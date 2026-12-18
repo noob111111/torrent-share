@@ -11,6 +11,7 @@ const elementIds = [
   "tracker-list-url", "import-trackers", "peer-limit", "upload-limit", "piece-length",
   "enable-dht", "enable-upnp", "network-acknowledgment", "create-share", "form-message",
   "status-pill", "empty-state", "share-status", "share-name", "content-size", "peer-port", "magnet-link",
+  "peer-count", "peer-empty", "peer-list", "compact-magnet", "compact-requirement",
   "copy-magnet", "copy-feedback", "uploaded-value", "speed-value", "ratio-value",
   "ratio-bar", "stop-share", "clear-share", "share-message",
 ];
@@ -38,6 +39,7 @@ function saveSettings() {
   localStorage.setItem("torrent-share.pieceLength", elements["piece-length"].value);
   localStorage.setItem("torrent-share.dht", String(elements["enable-dht"].checked));
   localStorage.setItem("torrent-share.upnp", String(elements["enable-upnp"].checked));
+  localStorage.setItem("torrent-share.compactMagnet", String(elements["compact-magnet"].checked));
   localStorage.setItem("torrent-share.trackerListUrl", elements["tracker-list-url"].value);
 }
 
@@ -47,12 +49,14 @@ function restoreSettings() {
   const pieceLength = localStorage.getItem("torrent-share.pieceLength");
   const dht = localStorage.getItem("torrent-share.dht");
   const upnp = localStorage.getItem("torrent-share.upnp");
+  const compactMagnet = localStorage.getItem("torrent-share.compactMagnet");
   const listUrl = localStorage.getItem("torrent-share.trackerListUrl");
   if (peerLimit) elements["peer-limit"].value = peerLimit;
   if (uploadLimit !== null) elements["upload-limit"].value = uploadLimit;
   if (pieceLength) elements["piece-length"].value = pieceLength;
   if (dht === "true") elements["enable-dht"].checked = true;
   if (upnp !== null) elements["enable-upnp"].checked = upnp === "true";
+  if (compactMagnet === "true") elements["compact-magnet"].checked = true;
   elements["tracker-list-url"].value = listUrl || DEFAULT_TRACKER_LIST;
 }
 
@@ -90,7 +94,12 @@ function renderTrackers() {
 }
 
 function updateCreateButton() {
-  const discoveryAvailable = trackerUrls.length > 0 || elements["enable-dht"].checked;
+  const dhtEnabled = elements["enable-dht"].checked;
+  const compactMagnet = elements["compact-magnet"].checked;
+  const discoveryAvailable = compactMagnet
+    ? dhtEnabled
+    : trackerUrls.length > 0 || dhtEnabled;
+  elements["compact-requirement"].hidden = !compactMagnet || dhtEnabled;
   elements["create-share"].disabled = !(
     sourcePath &&
     elements["network-acknowledgment"].checked &&
@@ -134,6 +143,22 @@ function renderStatus(snapshot) {
   elements["share-name"].textContent = snapshot.name;
   elements["content-size"].textContent = snapshot.total_human;
   elements["peer-port"].textContent = snapshot.peer_port ? String(snapshot.peer_port) : "Unavailable";
+  const peers = snapshot.peers || [];
+  elements["peer-count"].textContent = String(peers.length);
+  elements["peer-empty"].hidden = peers.length > 0;
+  elements["peer-list"].replaceChildren();
+  for (const peer of peers) {
+    const item = document.createElement("li");
+    item.className = "peer-item";
+    const address = document.createElement("span");
+    address.className = "peer-address";
+    address.textContent = peer.address;
+    const uploaded = document.createElement("span");
+    uploaded.className = "peer-uploaded";
+    uploaded.textContent = `${peer.uploaded_human} sent`;
+    item.append(address, uploaded);
+    elements["peer-list"].append(item);
+  }
   elements["selected-file-size"].textContent = snapshot.total_human;
   elements["magnet-link"].value = snapshot.magnet;
   elements["uploaded-value"].textContent = snapshot.uploaded_human;
@@ -261,6 +286,7 @@ async function createShare() {
       uploadLimitKib: Number(elements["upload-limit"].value),
       dhtEnabled: elements["enable-dht"].checked,
       upnpEnabled: elements["enable-upnp"].checked,
+      compactMagnet: elements["compact-magnet"].checked,
       networkAcknowledged: elements["network-acknowledgment"].checked,
     });
     renderStatus(snapshot);
@@ -365,7 +391,7 @@ document.addEventListener("click", (event) => {
   for (const button of document.querySelectorAll(".tip-trigger")) button.setAttribute("aria-expanded", "false");
 });
 
-for (const control of ["peer-limit", "upload-limit", "piece-length", "enable-dht", "enable-upnp", "tracker-list-url"]) {
+for (const control of ["peer-limit", "upload-limit", "piece-length", "enable-dht", "enable-upnp", "compact-magnet", "tracker-list-url"]) {
   elements[control].addEventListener("change", () => {
     saveSettings();
     updateCreateButton();

@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#f5f3ed" />
+    <meta name="theme-color" content="#11130f" />
     <title>Torrent Share</title>
   </head>
   <body>
@@ -23,10 +23,13 @@
 
       <main>
         <section class="tab-panel" id="panel-share" role="tabpanel" aria-labelledby="tab-share" data-panel="share">
-          <div class="page-heading">
-            <p class="eyebrow">YOUR LITTLE CORNER OF THE INTERNET</p>
-            <h1>Pick something.<br /><span>Pass it along.</span></h1>
-            <p class="page-subtitle">Make a magnet link, send it to a friend, and seed only for as long as you like.</p>
+          <div class="share-intro">
+            <span class="intro-mark" aria-hidden="true">↗</span>
+            <div>
+              <p class="eyebrow">TORRENT SHARE <span>/</span> OUTGOING</p>
+              <h1>New share</h1>
+              <p class="page-subtitle">Choose what leaves your device.</p>
+            </div>
           </div>
 
           <div class="share-layout">
@@ -87,6 +90,15 @@
                 <div class="share-name" id="share-name"></div>
                 <div class="share-size-row"><span>Content size</span><strong id="content-size">—</strong></div>
                 <div class="share-size-row"><span>Peer port (TCP)</span><strong id="peer-port">—</strong></div>
+                <section class="peer-section" aria-labelledby="peer-heading">
+                  <div class="peer-heading-row">
+                    <h3 id="peer-heading">Connected peers</h3>
+                    <span class="peer-count" id="peer-count">0</span>
+                  </div>
+                  <p class="peer-caption">IP address : port · amount this share has sent</p>
+                  <p class="peer-empty" id="peer-empty">No active peer connections yet.</p>
+                  <ul class="peer-list" id="peer-list" aria-label="Connected peer IP addresses"></ul>
+                </section>
                 <label class="magnet-label" for="magnet-link">Magnet link</label>
                 <div class="magnet-row">
                   <input id="magnet-link" readonly aria-label="Magnet link" />
@@ -208,6 +220,14 @@
                 <label class="toggle" for="enable-upnp" aria-hidden="true"></label>
                 <p class="setting-tip toggle-tip" id="upnp-tip" hidden>When supported, UPnP asks your router to forward the torrent’s incoming peer port. This often helps friends get past “requesting info,” especially when your router blocks incoming connections. Your router may reject the request; this does not bypass a VPN, carrier-grade NAT, or every firewall. It makes the BitTorrent listening port reachable from the internet while seeding. Turn it off if you do not want the app to change router port mappings.</p>
               </div>
+              <div class="toggle-setting">
+                <label class="toggle-copy" for="compact-magnet"><strong>Short magnet link</strong><small>Leave tracker addresses out of the link</small></label>
+                <button class="tip-trigger" type="button" aria-expanded="false" aria-controls="compact-tip" aria-label="About short magnet links">i</button>
+                <input id="compact-magnet" type="checkbox" />
+                <label class="toggle" for="compact-magnet" aria-hidden="true"></label>
+                <p class="setting-tip toggle-tip" id="compact-tip" hidden>This removes every tracker address from the magnet, which can make it much shorter. It only works for discovery when DHT is enabled on both ends; your friend’s client must support DHT. If DHT is off, the app will not let you create a tracker-free magnet. Tracker addresses are still used by your seeder, but your friend will not receive them in the link.</p>
+              </div>
+              <p class="compact-requirement" id="compact-requirement" hidden>Turn on DHT to use a short magnet link.</p>
               <p class="settings-footnote">Trackers and peers can see your IP address. File contents stay on your device until sent directly to peers.</p>
             </section>
           </div>
@@ -235,7 +255,7 @@
               <ol class="troubleshoot-list">
                 <li>Make sure your share says <strong>Seeding</strong> and your computer stays awake.</li>
                 <li>Send the complete magnet link again. If you changed trackers or settings, create a new torrent and send its new link.</li>
-                <li>In Settings, add trackers or turn on DHT. Then create a fresh torrent so the link includes the trackers.</li>
+                <li>In Settings, add trackers or turn on DHT. Then create a fresh torrent so the link includes the trackers. If you use a short magnet link, DHT must be enabled in your friend’s client too.</li>
                 <li>Keep <strong>Ask router to open a port</strong> enabled and allow Torrent Share through Windows Firewall. Some routers, VPNs, or mobile networks block incoming connections; UPnP cannot fix every network.</li>
                 <li>As a last resort, manually forward the TCP peer port shown under your share in the router or try a different network. The app cannot verify whether the port is reachable.</li>
               </ol>

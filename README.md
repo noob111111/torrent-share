@@ -41,15 +41,17 @@ npm.cmd test
 
 1. Pick a file or folder. Its total size is shown before you create the torrent. Files are hashed and served in place; Torrent Share does not copy their contents to a server.
 2. In **Settings**, add tracker URLs individually or paste a plain-text HTTPS `.txt` list URL into the tracker field to fetch and add its tracker URLs separately. The default list address is the `trackers_best.txt` list published by ngosang.
-3. Configure peer connections, upload speed cap, piece size, DHT discovery, and optional UPnP port forwarding. Open a setting’s **i** button for a detailed explanation of speed, network exposure, and tradeoffs.
+3. Configure peer connections, upload speed cap, piece size, DHT discovery, optional UPnP port forwarding, and optionally a short magnet link. Open a setting’s **i** button for a detailed explanation of speed, network exposure, and tradeoffs. A short link omits trackers and therefore requires DHT support on both sides.
 4. Read and accept the network visibility notice, then create the torrent. Copy the magnet link to share it.
 5. Use **Stop seeding** at any time. **Clear** stops the torrent session and clears its in-app state; your original files are left untouched.
 
 The app handles one share at a time. Tracker URLs and settings are stored in the app's local webview storage. The Help tab contains the quick start and troubleshooting notes; it is not shown on the Share tab.
 
+The Share tab lists connected peer IP addresses and ports while the torrent is active. If enabled in Settings, a short magnet link omits trackers and relies on DHT, which must also be enabled in the downloader's client.
+
 ## Privacy and networking
 
-Torrent Share hashes content locally. It does not send file contents to an app server; data is transferred only to peers over BitTorrent. A tracker receives your public IP address when contacted, and peers can see the IPs of other connected peers. Anyone who receives the magnet link may be able to access the content while you are seeding. DHT is disabled by default; enabling it shares peer-discovery information with the DHT network. UPnP port forwarding is enabled by default to improve inbound peer connections when the router supports it; it can make the torrent listening port reachable from the internet while seeding. Disable it in Settings if you do not want the app to ask your router to create a port mapping. The app does not create private/encrypted torrents or anonymize BitTorrent traffic. Share only content you have permission to distribute.
+Torrent Share hashes content locally. It does not send file contents to an app server; data is transferred only to peers over BitTorrent. A tracker receives your public IP address when contacted, and peers can see the IPs of other connected peers. The app shows connected peer addresses locally while seeding. Anyone who receives the magnet link may be able to access the content while you are seeding. DHT is disabled by default; enabling it shares peer-discovery information with the DHT network. UPnP port forwarding is enabled by default to improve inbound peer connections when the router supports it; it can make the torrent listening port reachable from the internet while seeding. Disable it in Settings if you do not want the app to ask your router to create a port mapping. Short magnet links omit tracker URLs and depend on DHT for discovery. The app does not create private/encrypted torrents or anonymize BitTorrent traffic. Share only content you have permission to distribute.
 
 Tracker-list downloads require HTTPS, reject redirects and non-public host addresses, and are limited to 2 MB. This restriction applies only to downloading a tracker list; custom tracker URLs can use HTTP, HTTPS, or UDP.
 

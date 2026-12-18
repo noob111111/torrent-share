@@ -36,6 +36,7 @@ struct ShareSnapshot {
     name: String,
     magnet: String,
     peer_port: Option<u16>,
+    peers: Vec<PeerSnapshot>,
     uploaded_bytes: u64,
     uploaded_human: String,
     total_bytes: u64,
@@ -45,6 +46,12 @@ struct ShareSnapshot {
     paused: bool,
     status_label: String,
     error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct PeerSnapshot {
+    address: String,
+    uploaded_human: String,
 }
 
 #[derive(Serialize)]
@@ -208,8 +215,32 @@ fn ratio_percent(uploaded: u64, total: u64) -> f64 {
     }
 }
 
+fn magnet_link(mut magnet: librqbit::Magnet, compact: bool) -> String {
+    if compact {
+        magnet.trackers.clear();
+    }
+    magnet.to_string()
+}
+
 fn snapshot(share: &ActiveShare) -> ShareSnapshot {
     let stats = share.torrent.stats();
+    let peers = share
+        .torrent
+        .live()
+        .map(|live| {
+            let mut peers: Vec<_> = live
+                .per_peer_stats_snapshot(librqbit::http_api_types::PeerStatsFilter::default())
+                .peers
+                .into_iter()
+                .map(|(address, stats)| PeerSnapshot {
+                    address,
+                    uploaded_human: format_bytes(stats.counters.uploaded_bytes),
+                })
+                .collect();
+            peers.sort_by(|left, right| left.address.cmp(&right.address));
+            peers
+        })
+        .unwrap_or_default();
     let paused = share.torrent.is_paused();
     let error = stats.error.clone();
     let status_label = if error.is_some() {
@@ -225,6 +256,7 @@ fn snapshot(share: &ActiveShare) -> ShareSnapshot {
         name: share.name.clone(),
         magnet: share.magnet.clone(),
         peer_port: share.session.announce_port(),
+        peers,
         uploaded_bytes: stats.uploaded_bytes,
         uploaded_human: format_bytes(stats.uploaded_bytes),
         total_bytes: stats.total_bytes,
@@ -319,6 +351,7 @@ async fn create_share(
     upload_limit_kib: u32,
     dht_enabled: bool,
     upnp_enabled: bool,
+    compact_magnet: bool,
     network_acknowledged: bool,
 ) -> Result<ShareSnapshot, String> {
     if !network_acknowledged {
@@ -345,6 +378,11 @@ async fn create_share(
     if trackers.is_empty() && !dht_enabled {
         return Err(
             "Add at least one tracker or enable DHT so peers can find this share.".to_string(),
+        );
+    }
+    if compact_magnet && !dht_enabled {
+        return Err(
+            "A short magnet link needs DHT enabled because it omits tracker addresses.".to_string(),
         );
     }
 
@@ -392,7 +430,7 @@ async fn create_share(
         )
         .await
         .map_err(|error| format!("Could not create or start the torrent: {error:#}"))?;
-    let magnet = created.as_magnet().to_string();
+    let magnet = magnet_link(created.as_magnet(), compact_magnet);
     let share = ActiveShare {
         session,
         torrent,
@@ -464,7 +502,9 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_bytes, is_public_ip, parse_tracker_list, ratio_percent, source_size};
+    use super::{
+        format_bytes, is_public_ip, magnet_link, parse_tracker_list, ratio_percent, source_size,
+    };
     use std::{
         fs,
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -504,6 +544,18 @@ mod tests {
         assert_eq!(ratio_percent(4_000_000_000, 2_000_000_000), 200.0);
         assert_eq!(ratio_percent(1_000_000_000, 2_000_000_000), 50.0);
         assert_eq!(ratio_percent(12, 0), 0.0);
+    }
+
+    #[test]
+    fn compact_magnet_omits_trackers_but_keeps_them_by_default() {
+        let source = "magnet:?xt=urn:btih:a621779b5e3d486e127c3efbca9b6f8d135f52e5&tr=udp://tracker.example:6969/announce";
+        let magnet = librqbit::Magnet::parse(source).unwrap();
+        let regular = magnet_link(magnet, false);
+        let compact = magnet_link(librqbit::Magnet::parse(source).unwrap(), true);
+        assert!(regular.contains("&tr=udp://tracker.example:6969/announce"));
+        assert!(!compact.contains("&tr="));
+        assert!(compact.starts_with("magnet:?xt=urn:btih:"));
+        assert!(compact.len() < regular.len());
     }
 
     #[test]
