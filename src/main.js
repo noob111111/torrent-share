@@ -18,6 +18,8 @@ const elementIds = [
   "enable-dht", "enable-upnp", "network-acknowledgment", "create-share", "form-message",
   "status-pill", "empty-state", "share-status", "share-name", "content-size", "peer-port", "magnet-link",
   "peer-count", "peer-empty", "peer-list", "compact-magnet", "compact-requirement",
+  "download-log-count", "download-log-path", "copy-log-path", "download-log-empty",
+  "download-log-list", "download-log-message",
   "copy-magnet", "copy-feedback", "save-torrent", "torrent-feedback", "check-progress",
   "check-progress-value", "check-progress-bar", "uploaded-value", "speed-value", "ratio-value",
   "ratio-bar", "stop-share", "clear-share", "share-message",
@@ -186,7 +188,32 @@ function renderStatus(snapshot) {
   elements["stop-share"].classList.toggle("button-resume", paused);
   elements["clear-share"].disabled = !paused;
   elements["share-message"].textContent = snapshot.error || "";
+  elements["download-log-message"].textContent = snapshot.peer_log_error || "";
   setStatus(snapshot.status_label, snapshot.error ? "error" : paused ? "paused" : "live");
+}
+
+function renderPeerDownloadLog(log) {
+  elements["download-log-count"].textContent = String(log.total_entries);
+  elements["download-log-path"].textContent = log.path;
+  elements["download-log-list"].replaceChildren();
+  elements["download-log-empty"].hidden = log.entries.length > 0;
+  for (const entry of log.entries) {
+    const item = document.createElement("li");
+    item.className = "download-log-item";
+    const address = document.createElement("span");
+    address.className = "download-log-address";
+    address.textContent = entry.address;
+    const name = document.createElement("span");
+    name.className = "download-log-name";
+    name.textContent = `${entry.torrent_name} · ${formatBytes(entry.uploaded_bytes)} observed`;
+    name.title = name.textContent;
+    const time = document.createElement("time");
+    time.className = "download-log-time";
+    time.dateTime = new Date(entry.timestamp_unix_ms).toISOString();
+    time.textContent = new Date(entry.timestamp_unix_ms).toLocaleString();
+    item.append(address, name, time);
+    elements["download-log-list"].append(item);
+  }
 }
 
 async function refreshStatus() {
@@ -196,6 +223,14 @@ async function refreshStatus() {
   } catch (error) {
     elements["share-message"].textContent = String(error);
     setStatus("Status unavailable", "error");
+  }
+}
+
+async function refreshPeerDownloadLog() {
+  try {
+    renderPeerDownloadLog(await invoke("get_peer_download_log"));
+  } catch (error) {
+    elements["download-log-message"].textContent = `Couldn't read the peer log: ${error}`;
   }
 }
 
@@ -378,6 +413,14 @@ elements["copy-magnet"].addEventListener("click", async () => {
     elements["copy-feedback"].textContent = "Link selected — copy it with Ctrl+C";
   }
 });
+elements["copy-log-path"].addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(elements["download-log-path"].textContent);
+    elements["download-log-message"].textContent = "Log file path copied.";
+  } catch (error) {
+    elements["download-log-message"].textContent = `Couldn't copy the log path: ${error}`;
+  }
+});
 elements["save-torrent"].addEventListener("click", async () => {
   try {
     const outputPath = await save({
@@ -436,3 +479,5 @@ elements["network-acknowledgment"].addEventListener("change", updateCreateButton
 restoreSettings();
 renderTrackers();
 updateCreateButton();
+void refreshPeerDownloadLog();
+setInterval(refreshPeerDownloadLog, 2000);

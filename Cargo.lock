@@ -5090,12 +5090,13 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "torrent-share"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "futures-util",
  "librqbit",
  "reqwest 0.12.28",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

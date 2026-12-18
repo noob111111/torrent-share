@@ -1,4 +1,7 @@
 use std::{
+    collections::HashSet,
+    fs::OpenOptions,
+    io::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -30,12 +33,15 @@ struct ActiveShare {
     torrent: Arc<ManagedTorrent>,
     magnet: String,
     torrent_bytes: Arc<Vec<u8>>,
+    peer_log_error: Arc<std::sync::Mutex<Option<String>>>,
+    peer_log_task: tokio::task::JoinHandle<()>,
     name: String,
     staged_source: Option<PathBuf>,
 }
 
 impl Drop for ActiveShare {
     fn drop(&mut self) {
+        self.peer_log_task.abort();
         if let Some(path) = self.staged_source.take() {
             let _ = remove_staged_source(&path);
         }
@@ -55,6 +61,7 @@ struct ShareSnapshot {
     ratio_percent: f64,
     check_progress_percent: u8,
     temporary_copy: bool,
+    peer_log_error: Option<String>,
     upload_speed: String,
     paused: bool,
     status_label: String,
@@ -65,6 +72,21 @@ struct ShareSnapshot {
 struct PeerSnapshot {
     address: String,
     uploaded_human: String,
+}
+
+#[derive(Clone, Serialize, serde::Deserialize)]
+struct PeerDownloadLogEntry {
+    timestamp_unix_ms: u64,
+    address: String,
+    torrent_name: String,
+    uploaded_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct PeerDownloadLogSnapshot {
+    entries: Vec<PeerDownloadLogEntry>,
+    total_entries: usize,
+    path: String,
 }
 
 #[derive(Serialize)]
@@ -282,6 +304,11 @@ fn snapshot(share: &ActiveShare) -> ShareSnapshot {
                 as u8
         },
         temporary_copy: share.staged_source.is_some(),
+        peer_log_error: share
+            .peer_log_error
+            .lock()
+            .ok()
+            .and_then(|error| error.clone()),
         upload_speed: stats
             .live
             .as_ref()
@@ -291,6 +318,110 @@ fn snapshot(share: &ActiveShare) -> ShareSnapshot {
         status_label: status_label.to_string(),
         error,
     }
+}
+
+fn append_peer_download_log_entry(path: &Path, entry: &PeerDownloadLogEntry) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("Could not open peer log {}: {error}", path.display()))?;
+    serde_json::to_writer(&mut file, entry)
+        .map_err(|error| format!("Could not encode peer log entry: {error}"))?;
+    file.write_all(b"\n")
+        .map_err(|error| format!("Could not write peer log {}: {error}", path.display()))?;
+    file.flush()
+        .map_err(|error| format!("Could not flush peer log {}: {error}", path.display()))
+}
+
+fn start_peer_logger(
+    torrent: Arc<ManagedTorrent>,
+    log_path: PathBuf,
+    torrent_name: String,
+    log_error: Arc<std::sync::Mutex<Option<String>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut logged_addresses = HashSet::new();
+        let mut interval = tokio::time::interval(Duration::from_millis(10));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let Some(live) = torrent.live() else {
+                continue;
+            };
+            let peer_stats =
+                live.per_peer_stats_snapshot(librqbit::http_api_types::PeerStatsFilter::default());
+            for (address, stats) in peer_stats.peers {
+                let uploaded_bytes = stats.counters.uploaded_bytes;
+                if uploaded_bytes == 0 || logged_addresses.contains(&address) {
+                    continue;
+                }
+                let timestamp_unix_ms =
+                    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                        Ok(duration) => duration.as_millis().min(u64::MAX as u128) as u64,
+                        Err(error) => {
+                            if let Ok(mut log_error) = log_error.lock() {
+                                *log_error =
+                                    Some(format!("Could not timestamp peer log entry: {error}"));
+                            }
+                            return;
+                        }
+                    };
+                let entry = PeerDownloadLogEntry {
+                    timestamp_unix_ms,
+                    address: address.clone(),
+                    torrent_name: torrent_name.clone(),
+                    uploaded_bytes,
+                };
+                if let Err(error) = append_peer_download_log_entry(&log_path, &entry) {
+                    if let Ok(mut log_error) = log_error.lock() {
+                        *log_error = Some(error);
+                    }
+                    return;
+                }
+                logged_addresses.insert(address);
+            }
+        }
+    })
+}
+
+fn read_peer_download_log(path: &Path) -> Result<PeerDownloadLogSnapshot, String> {
+    use std::io::BufRead;
+
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PeerDownloadLogSnapshot {
+                entries: Vec::new(),
+                total_entries: 0,
+                path: path.display().to_string(),
+            });
+        }
+        Err(error) => {
+            return Err(format!(
+                "Could not open peer log {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    let mut entries = std::collections::VecDeque::with_capacity(100);
+    let mut total_entries = 0usize;
+    for (index, line) in std::io::BufReader::new(file).lines().enumerate() {
+        let line =
+            line.map_err(|error| format!("Could not read peer log line {}: {error}", index + 1))?;
+        let entry: PeerDownloadLogEntry = serde_json::from_str(&line)
+            .map_err(|error| format!("Could not parse peer log line {}: {error}", index + 1))?;
+        total_entries = total_entries.saturating_add(1);
+        if entries.len() == 100 {
+            entries.pop_front();
+        }
+        entries.push_back(entry);
+    }
+    Ok(PeerDownloadLogSnapshot {
+        entries: entries.into_iter().rev().collect(),
+        total_entries,
+        path: path.display().to_string(),
+    })
 }
 
 fn validate_source(path: &Path) -> Result<(), String> {
@@ -575,6 +706,17 @@ async fn create_share(
         .map_err(|error| format!("Could not locate app data folder: {error}"))?;
     std::fs::create_dir_all(&data_dir)
         .map_err(|error| format!("Could not create app data folder: {error}"))?;
+    let peer_log_path = data_dir.join("peer-downloads.jsonl");
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&peer_log_path)
+        .map_err(|error| {
+            format!(
+                "Could not create peer log {}: {error}",
+                peer_log_path.display()
+            )
+        })?;
 
     let name = path
         .file_name()
@@ -654,17 +796,38 @@ async fn create_share(
         }
     };
     let magnet = magnet_link(created.as_magnet(), compact_magnet);
+    let peer_log_error = Arc::new(std::sync::Mutex::new(None));
+    let peer_log_task = start_peer_logger(
+        Arc::clone(&torrent),
+        peer_log_path.clone(),
+        name.clone(),
+        Arc::clone(&peer_log_error),
+    );
     let share = ActiveShare {
         session,
         torrent,
         magnet,
         torrent_bytes: Arc::new(torrent_bytes),
+        peer_log_error,
+        peer_log_task,
         name,
         staged_source,
     };
     let result = snapshot(&share);
     *active = Some(share);
     Ok(result)
+}
+
+#[tauri::command]
+async fn get_peer_download_log(app: tauri::AppHandle) -> Result<PeerDownloadLogSnapshot, String> {
+    let path = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate app data folder: {error}"))?
+        .join("peer-downloads.jsonl");
+    tokio::task::spawn_blocking(move || read_peer_download_log(&path))
+        .await
+        .map_err(|error| format!("Could not load peer log: {error}"))?
 }
 
 #[tauri::command]
@@ -744,6 +907,7 @@ pub fn run() {
             fetch_tracker_list_command,
             get_source_info,
             create_share,
+            get_peer_download_log,
             save_torrent_file,
             get_share_status,
             toggle_seeding,
@@ -756,8 +920,9 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_bytes, is_public_ip, magnet_link, parse_tracker_list, paths_refer_to_same_file,
-        ratio_percent, remove_staged_source, source_size, stage_source_for_seeding,
+        PeerDownloadLogEntry, append_peer_download_log_entry, format_bytes, is_public_ip,
+        magnet_link, parse_tracker_list, paths_refer_to_same_file, ratio_percent,
+        read_peer_download_log, remove_staged_source, source_size, stage_source_for_seeding,
     };
     use std::{
         fs,
@@ -824,6 +989,34 @@ mod tests {
         assert_eq!(ratio_percent(4_000_000_000, 2_000_000_000), 200.0);
         assert_eq!(ratio_percent(1_000_000_000, 2_000_000_000), 50.0);
         assert_eq!(ratio_percent(12, 0), 0.0);
+    }
+
+    #[test]
+    fn peer_log_reads_recent_records_and_preserves_total_count() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "torrent-share-peer-log-test-{}-{unique}.jsonl",
+            std::process::id()
+        ));
+        for index in 0..105 {
+            let entry = PeerDownloadLogEntry {
+                timestamp_unix_ms: index,
+                address: format!("192.0.2.{index}:6881"),
+                torrent_name: "test file".to_string(),
+                uploaded_bytes: index,
+            };
+            append_peer_download_log_entry(&path, &entry).expect("append test entry");
+        }
+        let log = read_peer_download_log(&path).expect("read peer log");
+        assert_eq!(log.total_entries, 105);
+        assert_eq!(log.entries.len(), 100);
+        assert_eq!(log.entries[0].timestamp_unix_ms, 104);
+        assert_eq!(log.entries[99].timestamp_unix_ms, 5);
+
+        fs::remove_file(path).expect("remove test log");
     }
 
     #[test]

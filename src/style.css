@@ -63,7 +63,7 @@ h1, h2, h3, p { margin-top: 0; }
 .heading-period { color: var(--lime); }
 
 .share-layout { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(300px, .75fr); align-items: start; gap: 13px; }
-.content-card, .status-card, .settings-card, .help-card { border: 1px solid var(--line); border-radius: 12px; background: linear-gradient(145deg, rgba(29,32,26,.98), rgba(24,27,22,.98)); }
+.content-card, .status-card, .settings-card, .help-card, .download-log-card { border: 1px solid var(--line); border-radius: 12px; background: linear-gradient(145deg, rgba(29,32,26,.98), rgba(24,27,22,.98)); }
 .content-card { padding: 22px; }
 .status-card { padding: 19px; }
 .section-title { display: flex; align-items: flex-start; gap: 11px; }
@@ -159,6 +159,17 @@ h1, h2, h3, p { margin-top: 0; }
 .button-stop.button-resume { border-color: #4b5a36; background: #262d1f; color: var(--lime); }
 .button-stop.button-resume:hover { background: #303a23; }
 .share-message { margin: 8px 0 0; color: #ed9e7d; font-size: 9px; line-height: 1.5; }
+.download-log-card { margin-top: 13px; padding: 17px 19px; }
+.download-log-heading { align-items: flex-start; }
+.download-log-heading h2 { margin: 0; font-size: 12px; }
+.download-log-heading p { margin: 5px 0 0; color: var(--muted); font-size: 9px; line-height: 1.5; }
+.log-location-row { display: flex; align-items: center; gap: 12px; margin-top: 12px; padding-top: 9px; border-top: 1px solid #32362e; }
+.log-location-row code { min-width: 0; flex: 1; overflow-wrap: anywhere; color: #9da08f; font-family: Consolas, monospace; font-size: 8px; }
+.download-log-list { display: grid; max-height: 250px; gap: 5px; overflow-y: auto; padding: 0; margin: 8px 0 0; list-style: none; }
+.download-log-item { display: grid; grid-template-columns: minmax(110px, .7fr) minmax(110px, 1fr) auto; align-items: center; gap: 10px; padding: 7px 9px; border: 1px solid #30342b; border-radius: 6px; background: #20231d; }
+.download-log-address { overflow: hidden; color: #c6c7bc; font-family: Consolas, monospace; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.download-log-name, .download-log-time { overflow: hidden; color: #929589; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
+.download-log-time { text-align: right; }
 .bottom-note { margin: 11px 2px 0; color: #818478; font-family: Consolas, monospace; font-size: 8px; }
 
 .settings-layout { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); align-items: start; gap: 12px; }
@@ -239,7 +250,10 @@ input:focus, select:focus { border-color: #82964e !important; box-shadow: 0 0 0 
   .share-intro { margin-bottom: 16px; }
   .intro-mark { width: 39px; height: 39px; }
   .share-intro h1 { font-size: 21px; }
-  .content-card, .status-card, .settings-card, .help-card { padding: 16px; border-radius: 10px; }
+  .content-card, .status-card, .settings-card, .help-card, .download-log-card { padding: 16px; border-radius: 10px; }
+  .download-log-item { grid-template-columns: minmax(95px, 1fr) auto; }
+  .download-log-name { grid-column: 1; }
+  .download-log-time { grid-column: 2; grid-row: 1 / span 2; }
   .picker-row { gap: 7px; }
   .picker-button { min-height: 74px; gap: 7px; padding: 9px; }
   .picker-symbol { width: 27px; height: 27px; }

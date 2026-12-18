@@ -126,6 +126,22 @@
               </div>
             </section>
           </div>
+          <section class="download-log-card" aria-labelledby="download-log-heading">
+            <div class="peer-heading-row download-log-heading">
+              <div>
+                <h2 id="download-log-heading">Peer download log</h2>
+                <p>Saved on this computer as soon as a peer receives data, including quick downloads. The list shows the latest 100 records.</p>
+              </div>
+              <span class="peer-count" id="download-log-count">0</span>
+            </div>
+            <div class="log-location-row">
+              <code id="download-log-path">Loading log location…</code>
+              <button class="text-button" id="copy-log-path" type="button">Copy path</button>
+            </div>
+            <p class="peer-empty" id="download-log-empty">No peer uploads recorded yet.</p>
+            <ul class="download-log-list" id="download-log-list" aria-label="Saved peer download records"></ul>
+            <p class="share-message" id="download-log-message" role="status" aria-live="polite"></p>
+          </section>
           <p class="bottom-note">Keep Torrent Share open while your friend downloads.</p>
         </section>
 
@@ -268,7 +284,7 @@
             </section>
             <section class="help-card help-wide">
               <h2>Your files &amp; your network</h2>
-              <p>Torrent Share makes the torrent on your computer; there is no file-upload server. Your files go only to connected BitTorrent peers. Trackers can see your IP address and the torrent info hash. DHT shares peer-discovery information publicly. UPnP can create an incoming router port mapping while seeding. The app does not anonymize traffic or make private/encrypted torrents.</p>
+              <p>Torrent Share makes the torrent on your computer; there is no file-upload server. Your files go only to connected BitTorrent peers. Trackers can see your IP address and the torrent info hash. DHT shares peer-discovery information publicly. UPnP can create an incoming router port mapping while seeding. Peer addresses that receive data are saved locally in the peer download log; copy its path from the Share tab. The app does not anonymize traffic or make private/encrypted torrents.</p>
               <p>Your share ratio is uploaded data divided by the original content size. A 200% ratio means peers have received data equal to twice the original size. The app shows the total size of the selected content separately.</p>
             </section>
           </div>
