@@ -90,6 +90,10 @@
                 <div class="share-name" id="share-name"></div>
                 <div class="share-size-row"><span>Content size</span><strong id="content-size">—</strong></div>
                 <div class="share-size-row"><span>Peer port (TCP)</span><strong id="peer-port">—</strong></div>
+                <div class="check-progress" id="check-progress" hidden>
+                  <div><span>Checking existing files</span><strong id="check-progress-value">0%</strong></div>
+                  <div class="check-track"><span id="check-progress-bar"></span></div>
+                </div>
                 <section class="peer-section" aria-labelledby="peer-heading">
                   <div class="peer-heading-row">
                     <h3 id="peer-heading">Connected peers</h3>
@@ -105,6 +109,8 @@
                   <button class="button button-copy" id="copy-magnet" type="button">Copy</button>
                 </div>
                 <span class="copy-feedback" id="copy-feedback" role="status"></span>
+                <button class="button button-secondary torrent-save" id="save-torrent" type="button">Save .torrent file</button>
+                <span class="copy-feedback" id="torrent-feedback" role="status"></span>
 
                 <div class="stats-grid">
                   <div class="stat-card"><span>UPLOADED</span><strong id="uploaded-value">0 B</strong></div>
@@ -208,9 +214,9 @@
               <div class="toggle-setting">
                 <label class="toggle-copy" for="enable-dht"><strong>Use DHT</strong><small>Find peers without a tracker</small></label>
                 <button class="tip-trigger" type="button" aria-expanded="false" aria-controls="dht-tip" aria-label="About DHT">i</button>
-                <input id="enable-dht" type="checkbox" />
+                <input id="enable-dht" type="checkbox" checked />
                 <label class="toggle" for="enable-dht" aria-hidden="true"></label>
-                <p class="setting-tip toggle-tip" id="dht-tip" hidden>DHT lets peers discover your share even when a tracker is missing or offline. It can help a friend who is stuck at “requesting info.” In exchange, your IP address and torrent info hash are visible to participants in the public DHT. Leave it off if you prefer tracker-only discovery.</p>
+                <p class="setting-tip toggle-tip" id="dht-tip" hidden>DHT lets peers discover your share even when a tracker is missing or offline. It is on by default, like the working Python version, to improve the chance that friends can find the torrent. In exchange, your IP address and torrent info hash are visible to participants in the public DHT. Turn it off if you prefer tracker-only discovery.</p>
               </div>
 
               <div class="toggle-setting">
@@ -228,7 +234,7 @@
                 <p class="setting-tip toggle-tip" id="compact-tip" hidden>This removes every tracker address from the magnet, which can make it much shorter. It only works for discovery when DHT is enabled on both ends; your friend’s client must support DHT. If DHT is off, the app will not let you create a tracker-free magnet. Tracker addresses are still used by your seeder, but your friend will not receive them in the link.</p>
               </div>
               <p class="compact-requirement" id="compact-requirement" hidden>Turn on DHT to use a short magnet link.</p>
-              <p class="settings-footnote">Trackers and peers can see your IP address. File contents stay on your device until sent directly to peers.</p>
+              <p class="settings-footnote">The default tracker set and DHT are enabled for peer discovery. Trackers and peers can see your IP address. File contents stay on your device until sent directly to peers.</p>
             </section>
           </div>
         </section>
@@ -245,7 +251,7 @@
               <ol class="help-steps">
                 <li><span>1</span><p>Choose a file or folder on the Share tab. Its size is shown before you start.</p></li>
                 <li><span>2</span><p>Confirm the network note and create the torrent. The app checks and hashes files locally.</p></li>
-                <li><span>3</span><p>Copy the magnet link to your friend. Keep this app open until they finish.</p></li>
+                <li><span>3</span><p>Copy the magnet link or save a .torrent file for your friend. Keep this app open until they finish.</p></li>
                 <li><span>4</span><p>Stop seeding whenever you want. Your original files are never moved or deleted.</p></li>
               </ol>
             </section>
@@ -255,9 +261,9 @@
               <ol class="troubleshoot-list">
                 <li>Make sure your share says <strong>Seeding</strong> and your computer stays awake.</li>
                 <li>Send the complete magnet link again. If you changed trackers or settings, create a new torrent and send its new link.</li>
-                <li>In Settings, add trackers or turn on DHT. Then create a fresh torrent so the link includes the trackers. If you use a short magnet link, DHT must be enabled in your friend’s client too.</li>
-                <li>Keep <strong>Ask router to open a port</strong> enabled and allow Torrent Share through Windows Firewall. Some routers, VPNs, or mobile networks block incoming connections; UPnP cannot fix every network.</li>
-                <li>As a last resort, manually forward the TCP peer port shown under your share in the router or try a different network. The app cannot verify whether the port is reachable.</li>
+                <li>Settings start with the same four trackers and DHT enabled as the working Python version. If you changed discovery settings, create a fresh torrent so the magnet contains the current trackers. If you use a short magnet link, DHT must be enabled in your friend’s client too.</li>
+                <li>Keep <strong>Ask router to open a port</strong> enabled, allow Torrent Share through Windows Firewall, and ensure TCP port 6881 is not already in use. Some routers, VPNs, or mobile networks block incoming connections; UPnP cannot fix every network.</li>
+                <li>As a last resort, manually forward TCP port 6881 in your router or try a different network. The app cannot verify whether the port is reachable.</li>
               </ol>
             </section>
             <section class="help-card help-wide">

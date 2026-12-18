@@ -1,10 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { isTrackerListAddress } from "./tracker-input.js";
 import "./style.css";
 
 const DEFAULT_TRACKER_LIST =
   "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt";
+const DEFAULT_TRACKERS = [
+  "udp://tracker.opentrackr.org:1337/announce",
+  "udp://open.demonii.com:1337/announce",
+  "udp://tracker.torrent.eu.org:451/announce",
+  "udp://exodus.desync.com:6969/announce",
+];
 const elementIds = [
   "pick-file", "pick-folder", "selected-file", "selected-file-name", "selected-file-path",
   "selected-file-size", "clear-selection", "tracker-input", "add-tracker", "tracker-list",
@@ -12,7 +18,8 @@ const elementIds = [
   "enable-dht", "enable-upnp", "network-acknowledgment", "create-share", "form-message",
   "status-pill", "empty-state", "share-status", "share-name", "content-size", "peer-port", "magnet-link",
   "peer-count", "peer-empty", "peer-list", "compact-magnet", "compact-requirement",
-  "copy-magnet", "copy-feedback", "uploaded-value", "speed-value", "ratio-value",
+  "copy-magnet", "copy-feedback", "save-torrent", "torrent-feedback", "check-progress",
+  "check-progress-value", "check-progress-bar", "uploaded-value", "speed-value", "ratio-value",
   "ratio-bar", "stop-share", "clear-share", "share-message",
 ];
 const elements = Object.fromEntries(elementIds.map((id) => [id, document.getElementById(id)]));
@@ -24,11 +31,13 @@ let statusTimer;
 let sourceLookup = 0;
 
 function loadTrackers() {
+  const savedTrackers = localStorage.getItem("torrent-share.trackers");
+  if (savedTrackers === null) return [...DEFAULT_TRACKERS];
   try {
-    const saved = JSON.parse(localStorage.getItem("torrent-share.trackers") || "[]");
+    const saved = JSON.parse(savedTrackers);
     return Array.isArray(saved) ? saved.filter((value) => typeof value === "string") : [];
   } catch {
-    return [];
+    return [...DEFAULT_TRACKERS];
   }
 }
 
@@ -54,7 +63,7 @@ function restoreSettings() {
   if (peerLimit) elements["peer-limit"].value = peerLimit;
   if (uploadLimit !== null) elements["upload-limit"].value = uploadLimit;
   if (pieceLength) elements["piece-length"].value = pieceLength;
-  if (dht === "true") elements["enable-dht"].checked = true;
+  if (dht !== null) elements["enable-dht"].checked = dht === "true";
   if (upnp !== null) elements["enable-upnp"].checked = upnp === "true";
   if (compactMagnet === "true") elements["compact-magnet"].checked = true;
   elements["tracker-list-url"].value = listUrl || DEFAULT_TRACKER_LIST;
@@ -142,6 +151,11 @@ function renderStatus(snapshot) {
   elements["share-status"].hidden = false;
   elements["share-name"].textContent = snapshot.name;
   elements["content-size"].textContent = snapshot.total_human;
+  const checking = snapshot.status_label === "Checking files";
+  const checkProgress = Number(snapshot.check_progress_percent) || 0;
+  elements["check-progress"].hidden = !checking;
+  elements["check-progress-value"].textContent = `${checkProgress}%`;
+  elements["check-progress-bar"].style.width = `${checkProgress}%`;
   elements["peer-port"].textContent = snapshot.peer_port ? String(snapshot.peer_port) : "Unavailable";
   const peers = snapshot.peers || [];
   elements["peer-count"].textContent = String(peers.length);
@@ -274,6 +288,8 @@ async function createShare() {
   if (!sourcePath) return;
   activeShare = true;
   updateCreateButton();
+  elements["copy-feedback"].textContent = "";
+  elements["torrent-feedback"].textContent = "";
   elements["create-share"].querySelector("span").textContent = "Checking files…";
   showMessage("Checking and hashing your files on this device. Large folders can take a while.");
   setStatus("Preparing", "working");
@@ -290,7 +306,12 @@ async function createShare() {
       networkAcknowledged: elements["network-acknowledgment"].checked,
     });
     renderStatus(snapshot);
-    showMessage("Your torrent is ready. Copy the magnet link to your friend.", "success");
+    showMessage(
+      snapshot.temporary_copy
+        ? "A temporary local copy is being seeded because the original file is locked or read-only. Send the magnet link or save the .torrent file."
+        : "Your torrent is ready. Send the magnet link or save the .torrent file.",
+      "success",
+    );
     clearInterval(statusTimer);
     statusTimer = setInterval(refreshStatus, 1000);
   } catch (error) {
@@ -355,6 +376,19 @@ elements["copy-magnet"].addEventListener("click", async () => {
   } catch {
     elements["magnet-link"].select();
     elements["copy-feedback"].textContent = "Link selected — copy it with Ctrl+C";
+  }
+});
+elements["save-torrent"].addEventListener("click", async () => {
+  try {
+    const outputPath = await save({
+      defaultPath: `${elements["share-name"].textContent || "share"}.torrent`,
+      filters: [{ name: "BitTorrent file", extensions: ["torrent"] }],
+    });
+    if (!outputPath) return;
+    await invoke("save_torrent_file", { outputPath });
+    elements["torrent-feedback"].textContent = `Saved ${basename(outputPath)}`;
+  } catch (error) {
+    elements["share-message"].textContent = String(error);
   }
 });
 

@@ -14,6 +14,7 @@ use serde::Serialize;
 use tauri::{Manager, State};
 use url::Url;
 
+const DEFAULT_PEER_PORT: u16 = 6881;
 const MAX_TRACKER_LIST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TRACKERS: usize = 200;
 const MAX_UPLOAD_LIMIT_KIB: u32 = 100_000;
@@ -28,6 +29,7 @@ struct ActiveShare {
     session: Arc<Session>,
     torrent: Arc<ManagedTorrent>,
     magnet: String,
+    torrent_bytes: Arc<Vec<u8>>,
     name: String,
     staged_source: Option<PathBuf>,
 }
@@ -51,6 +53,8 @@ struct ShareSnapshot {
     total_bytes: u64,
     total_human: String,
     ratio_percent: f64,
+    check_progress_percent: u8,
+    temporary_copy: bool,
     upload_speed: String,
     paused: bool,
     status_label: String,
@@ -271,6 +275,13 @@ fn snapshot(share: &ActiveShare) -> ShareSnapshot {
         total_bytes: stats.total_bytes,
         total_human: format_bytes(stats.total_bytes),
         ratio_percent: ratio_percent(stats.uploaded_bytes, stats.total_bytes),
+        check_progress_percent: if stats.total_bytes == 0 {
+            0
+        } else {
+            ((stats.progress_bytes as f64 / stats.total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+                as u8
+        },
+        temporary_copy: share.staged_source.is_some(),
         upload_speed: stats
             .live
             .as_ref()
@@ -311,12 +322,91 @@ fn paths_refer_to_same_file(source: &Path, running_executable: &Path) -> Result<
     }
 }
 
-fn stage_running_executable(
+fn source_opens_read_write(path: &Path) -> Result<bool, String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not inspect {}: {error}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Ok(true);
+    }
+    if metadata.is_file() {
+        return Ok(std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .is_ok());
+    }
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path)
+            .map_err(|error| format!("Could not read {}: {error}", path.display()))?
+        {
+            let entry = entry.map_err(|error| format!("Could not read folder entry: {error}"))?;
+            if !source_opens_read_write(&entry.path())? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn copy_source_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(source)
+        .map_err(|error| format!("Could not inspect {}: {error}", source.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_file() {
+        std::fs::copy(source, destination).map_err(|error| {
+            format!(
+                "Could not make a temporary copy of {}: {error}",
+                source.display()
+            )
+        })?;
+    } else if metadata.is_dir() {
+        std::fs::create_dir_all(destination)
+            .map_err(|error| format!("Could not create {}: {error}", destination.display()))?;
+        for entry in std::fs::read_dir(source)
+            .map_err(|error| format!("Could not read {}: {error}", source.display()))?
+        {
+            let entry = entry.map_err(|error| format!("Could not read folder entry: {error}"))?;
+            copy_source_tree(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+fn make_source_writable(path: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not prepare {}: {error}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mut permissions = metadata.permissions();
+    #[cfg(windows)]
+    permissions.set_readonly(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
+    std::fs::set_permissions(path, permissions)
+        .map_err(|error| format!("Could not prepare {}: {error}", path.display()))?;
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path)
+            .map_err(|error| format!("Could not read {}: {error}", path.display()))?
+        {
+            let entry = entry.map_err(|error| format!("Could not read folder entry: {error}"))?;
+            make_source_writable(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn stage_source_for_seeding(
     source: &Path,
     running_executable: &Path,
     staging_root: &Path,
 ) -> Result<Option<PathBuf>, String> {
-    if !paths_refer_to_same_file(source, running_executable)? {
+    if !paths_refer_to_same_file(source, running_executable)? && source_opens_read_write(source)? {
         return Ok(None);
     }
     let timestamp = std::time::SystemTime::now()
@@ -329,35 +419,24 @@ fn stage_running_executable(
     let staged_source = staging_dir.join(
         source
             .file_name()
-            .ok_or_else(|| "The selected executable has no file name.".to_string())?,
+            .ok_or_else(|| "The selected content has no file name.".to_string())?,
     );
-    if let Err(error) = std::fs::copy(source, &staged_source) {
-        let _ = std::fs::remove_dir(&staging_dir);
-        return Err(format!(
-            "Could not make a temporary copy of the running app: {error}"
-        ));
-    }
-    let mut permissions = match std::fs::metadata(&staged_source) {
-        Ok(metadata) => metadata.permissions(),
-        Err(error) => {
-            let _ = remove_staged_source(&staged_source);
-            return Err(format!(
-                "Could not prepare the temporary share copy: {error}"
-            ));
-        }
-    };
-    permissions.set_readonly(false);
-    if let Err(error) = std::fs::set_permissions(&staged_source, permissions) {
+    if let Err(error) =
+        copy_source_tree(source, &staged_source).and_then(|()| make_source_writable(&staged_source))
+    {
         let _ = remove_staged_source(&staged_source);
-        return Err(format!(
-            "Could not prepare the temporary share copy: {error}"
-        ));
+        return Err(error);
     }
     Ok(Some(staged_source))
 }
 
 fn remove_staged_source(path: &Path) -> Result<(), String> {
-    match std::fs::remove_file(path) {
+    let result = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match result {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -456,6 +535,9 @@ async fn create_share(
     }
     let path = PathBuf::from(&source_path);
     validate_source(&path)?;
+    if source_size(&path)? == 0 {
+        return Err("Choose a non-empty file or folder to create a torrent.".to_string());
+    }
     if !ALLOWED_PIECE_LENGTHS.contains(&piece_length) {
         return Err("Choose one of the available torrent piece sizes.".to_string());
     }
@@ -494,23 +576,6 @@ async fn create_share(
     std::fs::create_dir_all(&data_dir)
         .map_err(|error| format!("Could not create app data folder: {error}"))?;
 
-    let mut session_options = SessionOptions::default();
-    if !dht_enabled {
-        session_options.dht = None;
-    }
-    session_options.listen = Some(ListenerOptions {
-        enable_upnp_port_forwarding: upnp_enabled,
-        ..ListenerOptions::default()
-    });
-    session_options.disable_local_service_discovery = true;
-    session_options.peer_limit = Some(peer_limit);
-    session_options.ratelimits = LimitsConfig {
-        upload_bps: NonZeroU32::new(upload_limit_kib.saturating_mul(1024)),
-        ..LimitsConfig::default()
-    };
-    let session = Session::new_with_opts(data_dir.join("share-cache"), session_options)
-        .await
-        .map_err(|error| format!("Could not start the torrent session: {error:#}"))?;
     let name = path
         .file_name()
         .and_then(|value| value.to_str())
@@ -519,8 +584,37 @@ async fn create_share(
     let running_executable = std::env::current_exe()
         .map_err(|error| format!("Could not locate the running app: {error}"))?;
     let staged_source =
-        stage_running_executable(&path, &running_executable, &data_dir.join("staged-shares"))?;
+        stage_source_for_seeding(&path, &running_executable, &data_dir.join("staged-shares"))?;
     let source_to_seed = staged_source.as_deref().unwrap_or(&path);
+    let mut session_options = SessionOptions::default();
+    if !dht_enabled {
+        session_options.dht = None;
+    }
+    session_options.listen = Some(ListenerOptions {
+        listen_addr: (Ipv6Addr::UNSPECIFIED, DEFAULT_PEER_PORT).into(),
+        enable_upnp_port_forwarding: upnp_enabled,
+        ..ListenerOptions::default()
+    });
+    session_options.disable_local_service_discovery = false;
+    session_options.peer_limit = Some(peer_limit);
+    session_options.ratelimits = LimitsConfig {
+        upload_bps: NonZeroU32::new(upload_limit_kib.saturating_mul(1024)),
+        ..LimitsConfig::default()
+    };
+    let session = match Session::new_with_opts(data_dir.join("share-cache"), session_options).await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            let message = format!("Could not start the torrent session: {error:#}");
+            if let Some(staged_source) = &staged_source {
+                return match remove_staged_source(staged_source) {
+                    Ok(()) => Err(message),
+                    Err(cleanup_error) => Err(format!("{message}; {cleanup_error}")),
+                };
+            }
+            return Err(message);
+        }
+    };
     let created_torrent = session
         .create_and_serve_torrent(
             source_to_seed,
@@ -545,17 +639,56 @@ async fn create_share(
             return Err(error);
         }
     };
+    let torrent_bytes = match created.as_bytes() {
+        Ok(bytes) => bytes.to_vec(),
+        Err(error) => {
+            session.stop().await;
+            let message = format!("Could not serialize the .torrent file: {error:#}");
+            if let Some(staged_source) = &staged_source {
+                return match remove_staged_source(staged_source) {
+                    Ok(()) => Err(message),
+                    Err(cleanup_error) => Err(format!("{message}; {cleanup_error}")),
+                };
+            }
+            return Err(message);
+        }
+    };
     let magnet = magnet_link(created.as_magnet(), compact_magnet);
     let share = ActiveShare {
         session,
         torrent,
         magnet,
+        torrent_bytes: Arc::new(torrent_bytes),
         name,
         staged_source,
     };
     let result = snapshot(&share);
     *active = Some(share);
     Ok(result)
+}
+
+#[tauri::command]
+async fn save_torrent_file(state: State<'_, AppState>, output_path: String) -> Result<(), String> {
+    let active = state.share.lock().await;
+    let torrent_bytes = active
+        .as_ref()
+        .map(|share| Arc::clone(&share.torrent_bytes))
+        .ok_or_else(|| "There is no active share to save.".to_string())?;
+    drop(active);
+
+    let path = PathBuf::from(output_path);
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("torrent"))
+    {
+        return Err("Choose a file name ending in .torrent.".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        std::fs::write(&path, torrent_bytes.as_slice())
+            .map_err(|error| format!("Could not save {}: {error}", path.display()))
+    })
+    .await
+    .map_err(|error| format!("Could not save the .torrent file: {error}"))?
 }
 
 #[tauri::command]
@@ -611,6 +744,7 @@ pub fn run() {
             fetch_tracker_list_command,
             get_source_info,
             create_share,
+            save_torrent_file,
             get_share_status,
             toggle_seeding,
             clear_share
@@ -623,7 +757,7 @@ pub fn run() {
 mod tests {
     use super::{
         format_bytes, is_public_ip, magnet_link, parse_tracker_list, paths_refer_to_same_file,
-        ratio_percent, remove_staged_source, source_size, stage_running_executable,
+        ratio_percent, remove_staged_source, source_size, stage_source_for_seeding,
     };
     use std::{
         fs,
@@ -659,11 +793,112 @@ mod tests {
         assert_eq!(format_bytes(2_000_000_000), "2.00 GB");
     }
 
+    #[tokio::test]
+    async fn serialized_torrent_file_round_trips_to_the_same_info_hash() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "torrent-share-metainfo-test-{}-{unique}.bin",
+            std::process::id()
+        ));
+        fs::write(&path, b"torrent metainfo").expect("write source file");
+
+        let created = librqbit::create_torrent(
+            &path,
+            librqbit::CreateTorrentOptions::default(),
+            &librqbit::spawn_utils::BlockingSpawner::new(1),
+        )
+        .await
+        .expect("create torrent");
+        let bytes = created.as_bytes().expect("serialize torrent file");
+        let decoded = librqbit::torrent_from_bytes(&bytes).expect("parse torrent file");
+
+        assert_eq!(decoded.info_hash, created.info_hash());
+        fs::remove_file(path).expect("remove source file");
+    }
+
     #[test]
     fn upload_ratio_is_relative_to_content_size() {
         assert_eq!(ratio_percent(4_000_000_000, 2_000_000_000), 200.0);
         assert_eq!(ratio_percent(1_000_000_000, 2_000_000_000), 50.0);
         assert_eq!(ratio_percent(12, 0), 0.0);
+    }
+
+    #[test]
+    fn read_only_sources_are_copied_for_seeding() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "torrent-share-read-only-test-{}-{unique}.bin",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create test folder");
+        let source = root.join("read-only.bin");
+        let executable = root.join("other.exe");
+        fs::write(&source, b"seed data").expect("write test file");
+        fs::write(&executable, b"not the running executable").expect("write test executable");
+        let mut permissions = fs::metadata(&source)
+            .expect("read permissions")
+            .permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&source, permissions).expect("mark source read-only");
+
+        let staging_root = root.join("staging");
+        let staged = stage_source_for_seeding(&source, &executable, &staging_root)
+            .expect("stage read-only source")
+            .expect("read-only source should be staged");
+        assert_eq!(fs::read(&staged).expect("read staged file"), b"seed data");
+        assert_eq!(fs::read(&source).expect("read original file"), b"seed data");
+
+        remove_staged_source(&staged).expect("remove staged file");
+        fs::remove_file(source).expect("remove test file");
+        fs::remove_file(executable).expect("remove test executable");
+        fs::remove_dir(staging_root).expect("remove staging root");
+        fs::remove_dir(root).expect("remove test folder");
+    }
+
+    #[test]
+    fn folders_with_read_only_files_are_copied_for_seeding() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "torrent-share-read-only-folder-test-{}-{unique}",
+            std::process::id()
+        ));
+        let source = root.join("source");
+        let executable = root.join("other.exe");
+        fs::create_dir_all(source.join("nested")).expect("create source folder");
+        fs::write(source.join("nested").join("payload.bin"), b"seed data")
+            .expect("write test file");
+        fs::write(&executable, b"not the running executable").expect("write test executable");
+        let file = source.join("nested").join("payload.bin");
+        let mut permissions = fs::metadata(&file).expect("read permissions").permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).expect("mark source read-only");
+
+        let staging_root = root.join("staging");
+        let staged = stage_source_for_seeding(&source, &executable, &staging_root)
+            .expect("stage read-only folder")
+            .expect("folder containing read-only file should be staged");
+        assert_eq!(
+            fs::read(staged.join("nested").join("payload.bin")).expect("read staged file"),
+            b"seed data"
+        );
+        assert_eq!(fs::read(file).expect("read original file"), b"seed data");
+
+        remove_staged_source(&staged).expect("remove staged folder");
+        fs::remove_file(executable).expect("remove test executable");
+        fs::remove_dir(staging_root).expect("remove staging root");
+        fs::remove_file(source.join("nested").join("payload.bin")).expect("remove source file");
+        fs::remove_dir(source.join("nested")).expect("remove nested source folder");
+        fs::remove_dir(source).expect("remove source folder");
+        fs::remove_dir(root).expect("remove test root");
     }
 
     #[test]
@@ -716,7 +951,7 @@ mod tests {
         fs::write(&executable, b"running executable bytes").expect("write test executable");
 
         assert!(paths_refer_to_same_file(&executable, &executable).expect("compare paths"));
-        let staged = stage_running_executable(&executable, &executable, &staging_root)
+        let staged = stage_source_for_seeding(&executable, &executable, &staging_root)
             .expect("stage executable")
             .expect("running executable must be staged");
         assert_eq!(
@@ -755,7 +990,7 @@ mod tests {
 
         assert!(!paths_refer_to_same_file(&source, &executable).expect("compare paths"));
         assert!(
-            stage_running_executable(&source, &executable, &root.join("staging"))
+            stage_source_for_seeding(&source, &executable, &root.join("staging"))
                 .expect("check staging")
                 .is_none()
         );

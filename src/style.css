@@ -121,6 +121,11 @@ h1, h2, h3, p { margin-top: 0; }
 .share-name { overflow: hidden; margin-bottom: 10px; font-size: 12px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
 .share-size-row { display: flex; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid #32362e; color: var(--muted); font-size: 9px; }
 .share-size-row strong { color: var(--ink); font-family: Consolas, monospace; font-size: 10px; }
+.check-progress { padding: 8px 0; border-top: 1px solid #32362e; color: var(--muted); font-size: 8px; }
+.check-progress > div:first-child { display: flex; justify-content: space-between; gap: 8px; }
+.check-progress strong { color: var(--lime); font-family: Consolas, monospace; }
+.check-track { height: 4px; overflow: hidden; margin-top: 6px; border-radius: 99px; background: #34372f; }
+.check-track span { display: block; width: 0; height: 100%; border-radius: inherit; background: var(--lime); transition: width .2s ease; }
 .peer-section { margin: 5px 0 10px; padding: 10px 0; border-top: 1px solid #32362e; border-bottom: 1px solid #32362e; }
 .peer-heading-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .peer-heading-row h3 { margin: 0; font-size: 10px; font-weight: 680; }
@@ -138,6 +143,7 @@ h1, h2, h3, p { margin-top: 0; }
 .button-copy { min-height: 33px; border-color: #475238; background: #262d1f; color: var(--lime); }
 .button-copy:hover { background: #303a23; }
 .copy-feedback { display: block; min-height: 12px; margin-top: 4px; color: var(--lime); font-size: 8px; }
+.torrent-save { width: 100%; min-height: 32px; margin-top: 4px; border: 1px solid #41463a; }
 .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-top: 8px; }
 .stat-card { display: grid; gap: 5px; padding: 10px; border: 1px solid #32362e; border-radius: 7px; background: #20231d; }
 .stat-card span { color: #929589; font-family: Consolas, monospace; font-size: 7px; font-weight: 700; letter-spacing: .7px; }

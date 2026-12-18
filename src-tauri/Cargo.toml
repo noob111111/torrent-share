@@ -1,6 +1,6 @@
 [package]
 name = "torrent-share"
-version = "0.3.1"
+version = "0.3.2"
 description = "A simple desktop app for creating and seeding torrents"
 authors = ["Torrent Share contributors"]
 edition = "2024"
