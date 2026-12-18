@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#111714" />
+    <title>Torrent Share</title>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="#" aria-label="Torrent Share home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" fill="none">
+              <path d="M16 3.5 26.8 9.7v12.6L16 28.5 5.2 22.3V9.7L16 3.5Z" stroke="currentColor" stroke-width="1.7" />
+              <path d="M16 9v14M9.6 12.7l12.8 7.1M22.4 12.7 9.6 19.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+              <circle cx="16" cy="16" r="2.4" fill="currentColor" />
+            </svg>
+          </span>
+          <span class="brand-name">torrent<span>share</span></span>
+        </a>
+        <span class="local-badge"><span></span> Local-first · peer-to-peer</span>
+      </header>
+
+      <main>
+        <section class="intro">
+          <div class="eyebrow"><span class="eyebrow-line"></span> YOUR FILES, YOUR PEERS</div>
+          <h1>Share a little<br /><span>more directly.</span></h1>
+          <p>Turn a file or folder into a torrent. Share the magnet link with someone you trust, and keep seeding for as long as you choose.</p>
+        </section>
+
+        <section class="workspace" aria-label="Create a torrent share">
+          <div class="panel share-panel">
+            <div class="panel-heading">
+              <div>
+                <span class="step-label">01 / CONTENT</span>
+                <h2>Choose what to share</h2>
+              </div>
+              <span class="step-icon" aria-hidden="true">↗</span>
+            </div>
+
+            <div class="picker-grid">
+              <button class="picker-card" id="pick-file" type="button">
+                <span class="picker-icon file-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none"><path d="M13.5 3.75H7.75A1.75 1.75 0 0 0 6 5.5v13A1.75 1.75 0 0 0 7.75 20.25h8.5A1.75 1.75 0 0 0 18 18.5V8.25L13.5 3.75Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M13 4v4.5h4.5M9 12h6M9 15.5h6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+                </span>
+                <span class="picker-title">A single file</span>
+                <span class="picker-caption">Choose a file from your device</span>
+              </button>
+              <button class="picker-card" id="pick-folder" type="button">
+                <span class="picker-icon folder-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none"><path d="M3.75 7.25A1.75 1.75 0 0 1 5.5 5.5h4.15l1.8 1.85h7.05a1.75 1.75 0 0 1 1.75 1.75v8.4a1.75 1.75 0 0 1-1.75 1.75H5.5a1.75 1.75 0 0 1-1.75-1.75v-10.25Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M3.9 9.7h16.2" stroke="currentColor" stroke-width="1.5"/></svg>
+                </span>
+                <span class="picker-title">A whole folder</span>
+                <span class="picker-caption">Share a folder and its contents</span>
+              </button>
+            </div>
+
+            <div class="selected-file" id="selected-file" hidden>
+              <span class="selected-file-mark" aria-hidden="true">✓</span>
+              <span class="selected-file-copy">
+                <span class="selected-file-name" id="selected-file-name"></span>
+                <span class="selected-file-path" id="selected-file-path"></span>
+              </span>
+              <button class="icon-button" id="clear-selection" type="button" aria-label="Remove selected item">×</button>
+            </div>
+
+            <div class="section-divider"></div>
+
+            <div class="panel-heading trackers-heading">
+              <div>
+                <span class="step-label">02 / DISCOVERY</span>
+                <h2>Help peers find you</h2>
+              </div>
+              <span class="section-count" id="tracker-count">0 trackers</span>
+            </div>
+            <p class="section-hint">Add trackers to help peers connect. DHT is optional and stays off unless you turn it on.</p>
+
+            <div class="tracker-entry">
+              <label class="sr-only" for="tracker-input">Tracker URL</label>
+              <input id="tracker-input" type="url" placeholder="udp://tracker.example.org:6969/announce" autocomplete="off" />
+              <button class="button button-subtle" id="add-tracker" type="button">Add tracker</button>
+            </div>
+            <ul class="tracker-list" id="tracker-list" aria-label="Added trackers"></ul>
+
+            <details class="tracker-import">
+              <summary>Import a tracker list from the web</summary>
+              <div class="import-row">
+                <label class="sr-only" for="tracker-list-url">HTTPS tracker-list URL</label>
+                <input id="tracker-list-url" type="url" value="https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt" />
+                <button class="button button-subtle" id="import-trackers" type="button">Import list</button>
+              </div>
+              <p class="fine-print">Only HTTPS lists are fetched. The list is checked and saved locally; its contents are added to the torrent's tracker metadata.</p>
+            </details>
+
+            <div class="settings-block">
+              <div class="settings-title">
+                <span class="step-label">03 / SETTINGS</span>
+                <span class="settings-note">Simple controls, sensible defaults</span>
+              </div>
+              <div class="settings-grid">
+                <label class="setting-field">
+                  <span>Peer connections</span>
+                  <select id="peer-limit">
+                    <option value="40">40 · Light</option>
+                    <option value="80" selected>80 · Balanced</option>
+                    <option value="160">160 · More reach</option>
+                  </select>
+                </label>
+                <label class="setting-field">
+                  <span>Upload limit <small>(0 = unlimited)</small></span>
+                  <div class="number-with-unit"><input id="upload-limit" type="number" min="0" max="100000" step="64" value="0" /><span>KiB/s</span></div>
+                </label>
+                <label class="setting-field">
+                  <span>Torrent piece size</span>
+                  <select id="piece-length">
+                    <option value="262144">256 KiB · Small files</option>
+                    <option value="1048576" selected>1 MiB · Balanced</option>
+                    <option value="4194304">4 MiB · Large files</option>
+                    <option value="16777216">16 MiB · Very large files</option>
+                  </select>
+                </label>
+                <label class="toggle-setting">
+                  <span class="toggle-copy"><strong>Enable DHT</strong><small>Find peers without a tracker</small></span>
+                  <input id="enable-dht" type="checkbox" />
+                  <span class="toggle" aria-hidden="true"></span>
+                </label>
+              </div>
+            </div>
+
+            <label class="privacy-check">
+              <input id="network-acknowledgment" type="checkbox" />
+              <span class="checkmark" aria-hidden="true"></span>
+              <span>I understand that trackers and peers can see my IP address. Anyone with this magnet link may access the shared files.</span>
+            </label>
+            <div class="privacy-note"><span aria-hidden="true">ⓘ</span> Torrent metadata is created on your device. File contents are sent only to connected peers; Torrent Share does not upload files to a server.</div>
+
+            <button class="button button-primary create-button" id="create-share" type="button" disabled>
+              <span>Create torrent &amp; start seeding</span>
+              <span aria-hidden="true">→</span>
+            </button>
+            <p class="form-message" id="form-message" role="status" aria-live="polite"></p>
+          </div>
+
+          <aside class="right-column">
+            <section class="panel guide-panel">
+              <span class="step-label">HOW IT WORKS</span>
+              <div class="guide-step"><span>1</span><p><strong>Pick your content</strong><small>Choose a file or a folder to share.</small></p></div>
+              <div class="guide-step"><span>2</span><p><strong>Create a magnet link</strong><small>Your device hashes the files locally.</small></p></div>
+              <div class="guide-step"><span>3</span><p><strong>Share, then stop anytime</strong><small>Send the link. You control seeding.</small></p></div>
+              <div class="guide-footnote"><span class="pulse-dot"></span> Your computer is the seed. It must stay on to share.</div>
+            </section>
+
+            <section class="panel status-panel" id="status-panel">
+              <div class="status-heading">
+                <span class="step-label">SEEDING STATUS</span>
+                <span class="status-pill status-idle" id="status-pill"><span></span> Not sharing</span>
+              </div>
+              <div class="empty-state" id="empty-state">
+                <span class="empty-orbit" aria-hidden="true"><span>↗</span></span>
+                <strong>Your share will appear here</strong>
+                <p>Pick something to share and create your first torrent.</p>
+              </div>
+              <div class="share-status" id="share-status" hidden>
+                <div class="share-name" id="share-name"></div>
+                <div class="magnet-label">MAGNET LINK</div>
+                <div class="magnet-row">
+                  <input id="magnet-link" readonly aria-label="Magnet link" />
+                  <button class="icon-button copy-button" id="copy-magnet" type="button" aria-label="Copy magnet link">⧉</button>
+                </div>
+                <span class="copy-feedback" id="copy-feedback" role="status"></span>
+                <div class="stats-grid">
+                  <div class="stat-card"><span>UPLOADED</span><strong id="uploaded-value">0 B</strong><small id="uploaded-unit">of 0 B total</small></div>
+                  <div class="stat-card"><span>UPLOAD SPEED</span><strong id="speed-value">0 B/s</strong><small>current rate</small></div>
+                </div>
+                <div class="ratio-row">
+                  <span>Share ratio</span>
+                  <strong id="ratio-value">0%</strong>
+                </div>
+                <div class="ratio-track"><span id="ratio-bar"></span></div>
+                <p class="ratio-explainer">Uploaded data ÷ content size. A 200% ratio means peers received twice the original size.</p>
+                <div class="status-actions">
+                  <button class="button button-danger" id="stop-share" type="button">Stop seeding</button>
+                  <button class="button button-subtle" id="clear-share" type="button">New share</button>
+                </div>
+                <p class="share-message" id="share-message"></p>
+              </div>
+            </section>
+
+            <p class="footer-note">Made for sharing files you have permission to distribute.</p>
+          </aside>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

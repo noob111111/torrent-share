@@ -1,0 +1,453 @@
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use librqbit::{
+    CreateTorrentOptions, ManagedTorrent, Session, SessionOptions, limits::LimitsConfig,
+};
+use serde::Serialize;
+use tauri::{Manager, State};
+use url::Url;
+
+const MAX_TRACKER_LIST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TRACKERS: usize = 200;
+const MAX_UPLOAD_LIMIT_KIB: u32 = 100_000;
+const ALLOWED_PIECE_LENGTHS: [u32; 4] = [262_144, 1_048_576, 4_194_304, 16_777_216];
+
+#[derive(Default)]
+struct AppState {
+    share: tokio::sync::Mutex<Option<ActiveShare>>,
+}
+
+struct ActiveShare {
+    session: Arc<Session>,
+    torrent: Arc<ManagedTorrent>,
+    magnet: String,
+    name: String,
+}
+
+#[derive(Clone, Serialize)]
+struct ShareSnapshot {
+    name: String,
+    magnet: String,
+    uploaded_bytes: u64,
+    uploaded_human: String,
+    total_bytes: u64,
+    total_human: String,
+    ratio_percent: f64,
+    upload_speed: String,
+    paused: bool,
+    status_label: String,
+    error: Option<String>,
+}
+
+fn parse_tracker_list(input: &str) -> Result<Vec<String>, String> {
+    let mut trackers = Vec::new();
+    for (line_number, raw_line) in input.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        let url = Url::parse(line)
+            .map_err(|_| format!("Line {} is not a valid tracker URL.", line_number + 1))?;
+        if !matches!(url.scheme(), "http" | "https" | "udp")
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(format!(
+                "Line {} must be an HTTP, HTTPS, or UDP tracker URL without credentials or a fragment.",
+                line_number + 1
+            ));
+        }
+        let normalized = url.to_string();
+        if !trackers.contains(&normalized) {
+            trackers.push(normalized);
+            if trackers.len() > MAX_TRACKERS {
+                return Err(format!(
+                    "A tracker list can contain at most {MAX_TRACKERS} unique URLs."
+                ));
+            }
+        }
+    }
+    if trackers.is_empty() {
+        return Err("No valid tracker URLs were found.".to_string());
+    }
+    Ok(trackers)
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_ipv4(ip),
+        IpAddr::V6(ip) => is_public_ipv6(ip),
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || octets[0] == 0
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 0)
+        || (octets[0] == 198 && (18..=19).contains(&octets[1])))
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (segments[0] & 0xfe00) == 0xfc00
+        || (segments[0] & 0xffc0) == 0xfe80
+        || ip
+            .to_ipv4_mapped()
+            .is_some_and(|mapped| !is_public_ipv4(mapped)))
+}
+
+async fn fetch_tracker_list(url: &str) -> Result<Vec<String>, String> {
+    let parsed =
+        Url::parse(url).map_err(|_| "Enter a valid HTTPS tracker-list URL.".to_string())?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("Tracker lists must use HTTPS and cannot include credentials.".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "The tracker-list URL has no host.".to_string())?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addresses: Vec<SocketAddr> = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
+        Some(url::Host::Ipv6(ip)) => vec![SocketAddr::new(IpAddr::V6(ip), port)],
+        _ => tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|error| format!("Could not resolve the tracker-list host: {error}"))?
+            .collect(),
+    };
+    if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
+        return Err("The tracker-list host must resolve only to public IP addresses.".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, &addresses)
+        .build()
+        .map_err(|error| format!("Could not prepare a secure request: {error}"))?;
+    let response = client
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|error| format!("Could not fetch the tracker list: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "The tracker-list server returned {}.",
+            response.status()
+        ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_TRACKER_LIST_BYTES as u64)
+    {
+        return Err("The tracker list is larger than the 2 MB safety limit.".to_string());
+    }
+    let mut stream = response.bytes_stream();
+    let mut content = Vec::new();
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        let chunk = chunk.map_err(|error| format!("Could not read the tracker list: {error}"))?;
+        if content.len().saturating_add(chunk.len()) > MAX_TRACKER_LIST_BYTES {
+            return Err("The tracker list is larger than the 2 MB safety limit.".to_string());
+        }
+        content.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8(content)
+        .map_err(|_| "The tracker list is not valid UTF-8 text.".to_string())?;
+    parse_tracker_list(&text)
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1_000.0 && unit < UNITS.len() - 1 {
+        value /= 1_000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.2} {}", UNITS[unit])
+    }
+}
+
+fn ratio_percent(uploaded: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        uploaded as f64 / total as f64 * 100.0
+    }
+}
+
+fn snapshot(share: &ActiveShare) -> ShareSnapshot {
+    let stats = share.torrent.stats();
+    let paused = share.torrent.is_paused();
+    let error = stats.error.clone();
+    let status_label = if error.is_some() {
+        "Error"
+    } else if paused {
+        "Paused"
+    } else if stats.finished {
+        "Seeding"
+    } else {
+        "Checking files"
+    };
+    ShareSnapshot {
+        name: share.name.clone(),
+        magnet: share.magnet.clone(),
+        uploaded_bytes: stats.uploaded_bytes,
+        uploaded_human: format_bytes(stats.uploaded_bytes),
+        total_bytes: stats.total_bytes,
+        total_human: format_bytes(stats.total_bytes),
+        ratio_percent: ratio_percent(stats.uploaded_bytes, stats.total_bytes),
+        upload_speed: stats
+            .live
+            .as_ref()
+            .map(|live| live.upload_speed.to_string())
+            .unwrap_or_else(|| "0 B/s".to_string()),
+        paused,
+        status_label: status_label.to_string(),
+        error,
+    }
+}
+
+fn validate_source(path: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not read the selected path: {error}"))?;
+    if metadata.file_type().is_symlink() {
+        return Err("Choose a file or folder directly, not a symbolic link.".to_string());
+    }
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err("Choose a regular file or a folder.".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn parse_tracker_list_command(input: String) -> Result<Vec<String>, String> {
+    parse_tracker_list(&input)
+}
+
+#[tauri::command]
+async fn fetch_tracker_list_command(url: String) -> Result<Vec<String>, String> {
+    fetch_tracker_list(&url).await
+}
+
+#[tauri::command]
+async fn create_share(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    source_path: String,
+    trackers: Vec<String>,
+    piece_length: u32,
+    peer_limit: usize,
+    upload_limit_kib: u32,
+    dht_enabled: bool,
+    network_acknowledged: bool,
+) -> Result<ShareSnapshot, String> {
+    if !network_acknowledged {
+        return Err("Confirm the network-visibility notice before starting a share.".to_string());
+    }
+    let path = PathBuf::from(&source_path);
+    validate_source(&path)?;
+    if !ALLOWED_PIECE_LENGTHS.contains(&piece_length) {
+        return Err("Choose one of the available torrent piece sizes.".to_string());
+    }
+    if !(1..=500).contains(&peer_limit) {
+        return Err("The peer limit must be between 1 and 500.".to_string());
+    }
+    if upload_limit_kib > MAX_UPLOAD_LIMIT_KIB {
+        return Err(format!(
+            "The upload limit must be 0 (unlimited) or at most {MAX_UPLOAD_LIMIT_KIB} KiB/s."
+        ));
+    }
+    let trackers = if trackers.is_empty() {
+        Vec::new()
+    } else {
+        parse_tracker_list(&trackers.join("\n"))?
+    };
+    if trackers.is_empty() && !dht_enabled {
+        return Err(
+            "Add at least one tracker or enable DHT so peers can find this share.".to_string(),
+        );
+    }
+
+    let mut active = state.share.lock().await;
+    if active.is_some() {
+        return Err("Stop and clear the current share before creating another one.".to_string());
+    }
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate app data folder: {error}"))?;
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|error| format!("Could not create app data folder: {error}"))?;
+
+    let mut session_options = SessionOptions::default();
+    if !dht_enabled {
+        session_options.dht = None;
+    }
+    session_options.disable_local_service_discovery = true;
+    session_options.peer_limit = Some(peer_limit);
+    session_options.ratelimits = LimitsConfig {
+        upload_bps: NonZeroU32::new(upload_limit_kib.saturating_mul(1024)),
+        ..LimitsConfig::default()
+    };
+    let session = Session::new_with_opts(data_dir.join("share-cache"), session_options)
+        .await
+        .map_err(|error| format!("Could not start the torrent session: {error:#}"))?;
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("Shared files")
+        .to_string();
+    let (created, torrent) = session
+        .create_and_serve_torrent(
+            &path,
+            CreateTorrentOptions {
+                name: None,
+                trackers,
+                piece_length: Some(piece_length),
+            },
+        )
+        .await
+        .map_err(|error| format!("Could not create or start the torrent: {error:#}"))?;
+    let magnet = created.as_magnet().to_string();
+    let share = ActiveShare {
+        session,
+        torrent,
+        magnet,
+        name,
+    };
+    let result = snapshot(&share);
+    *active = Some(share);
+    Ok(result)
+}
+
+#[tauri::command]
+async fn get_share_status(state: State<'_, AppState>) -> Result<ShareSnapshot, String> {
+    let active = state.share.lock().await;
+    active
+        .as_ref()
+        .map(snapshot)
+        .ok_or_else(|| "There is no active share.".to_string())
+}
+
+#[tauri::command]
+async fn toggle_seeding(state: State<'_, AppState>) -> Result<ShareSnapshot, String> {
+    let active = state.share.lock().await;
+    let share = active
+        .as_ref()
+        .ok_or_else(|| "There is no active share.".to_string())?;
+    if share.torrent.is_paused() {
+        share
+            .session
+            .unpause(&share.torrent)
+            .await
+            .map_err(|error| format!("Could not resume seeding: {error:#}"))?;
+    } else {
+        share
+            .session
+            .pause(&share.torrent)
+            .await
+            .map_err(|error| format!("Could not stop seeding: {error:#}"))?;
+    }
+    Ok(snapshot(share))
+}
+
+#[tauri::command]
+async fn clear_share(state: State<'_, AppState>) -> Result<(), String> {
+    let mut active = state.share.lock().await;
+    if let Some(share) = active.take() {
+        share.session.stop().await;
+    }
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            parse_tracker_list_command,
+            fetch_tracker_list_command,
+            create_share,
+            get_share_status,
+            toggle_seeding,
+            clear_share
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Torrent Share");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_bytes, is_public_ip, parse_tracker_list, ratio_percent};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn tracker_lists_trim_comments_and_deduplicate() {
+        let parsed = parse_tracker_list(
+            "# comment\n\n https://tracker.example/announce \nhttps://tracker.example/announce\nudp://tracker.example:6969",
+        )
+        .expect("valid tracker list");
+        assert_eq!(
+            parsed,
+            [
+                "https://tracker.example/announce",
+                "udp://tracker.example:6969"
+            ]
+        );
+    }
+
+    #[test]
+    fn tracker_lists_reject_unsupported_schemes_and_credentials() {
+        assert!(parse_tracker_list("file:///private/data").is_err());
+        assert!(parse_tracker_list("https://user:pass@tracker.example/announce").is_err());
+    }
+
+    #[test]
+    fn byte_formatting_uses_decimal_units() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1_500), "1.50 KB");
+        assert_eq!(format_bytes(2_000_000_000), "2.00 GB");
+    }
+
+    #[test]
+    fn upload_ratio_is_relative_to_content_size() {
+        assert_eq!(ratio_percent(4_000_000_000, 2_000_000_000), 200.0);
+        assert_eq!(ratio_percent(1_000_000_000, 2_000_000_000), 50.0);
+        assert_eq!(ratio_percent(12, 0), 0.0);
+    }
+
+    #[test]
+    fn tracker_list_hosts_must_be_public() {
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2))));
+        assert!(is_public_ip(IpAddr::V6(
+            "2001:4860:4860::8888".parse().unwrap()
+        )));
+        assert!(!is_public_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    }
+}
