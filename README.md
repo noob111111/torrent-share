@@ -2,6 +2,15 @@
 
 A local-first desktop app for creating a torrent from a file or folder, sharing its magnet link, and controlling how long it seeds. The desktop shell and torrent engine are Rust (Tauri 2 and librqbit); the interface is a small Vite frontend.
 
+## Features
+
+- Create and seed a torrent from a file or folder, with local content-size and file-check progress.
+- Share either a magnet link or a downloadable `.torrent` file.
+- Configure individual trackers or import a plain-text tracker list. The default setup includes four public trackers, DHT, local peer discovery, UPnP, and TCP port 6881 to help peers find and connect to each other.
+- See current peer addresses, upload speed, total uploaded data, and upload ratio.
+- Keep a local JSON Lines log of peer addresses that receive data. The log survives app restarts and share clearing.
+- Use a dark desktop UI with separate Share, Settings, and Help tabs, including detailed setting explanations.
+
 ## Run it
 
 You need Rust and Cargo, Node.js with npm, and the platform prerequisites for [Tauri 2](https://v2.tauri.app/start/prerequisites/). On Windows, install the Microsoft C++ Build Tools and WebView2 Runtime.
@@ -47,13 +56,15 @@ npm.cmd test
 
 The app handles one share at a time. Tracker URLs and settings are stored in the app's local webview storage. The Help tab contains the quick start and troubleshooting notes; it is not shown on the Share tab.
 
-The Share tab lists connected peer IP addresses and ports while the torrent is active. It also keeps a local peer download log: when the app detects that it has uploaded data to a peer, it immediately appends that peer's address, time, torrent name, and bytes observed to `peer-downloads.jsonl` in Torrent Share's per-user app-data folder. This backend logger checks every 10 ms, so it can retain records for transfers too short to appear during the UI's one-second refresh. The Share tab shows the latest 100 records and lets you copy the full log path. The file remains after you clear a share or close the app. Save `.torrent` from the share card to create a standard metainfo file containing the same info hash and tracker list as the magnet. If enabled in Settings, a short magnet link omits trackers and relies on DHT, which must also be enabled in the downloader's client.
+The Share tab lists currently connected peer IP addresses and ports. It also shows the latest 100 entries from `peer-downloads.jsonl` and a button to copy the log's full path. The app checks live peer upload counters every 10 ms and appends an address, timestamp, torrent name, and bytes observed once a peer has received data. The file is stored in Torrent Share's per-user app-data folder and remains after clearing a share or closing the app.
+
+The peer log is best-effort: it records a peer after the engine reports uploaded bytes, not when a download completes. A peer that disconnects before the next counter check might not be recorded, and the log cannot confirm that a peer downloaded the whole file. Saving a `.torrent` file creates standard metainfo with the same info hash and tracker list as the magnet. A short magnet link omits trackers and relies on DHT, which must also be enabled in the downloader's client.
 
 If a selected file cannot be opened in read/write mode by the torrent engine (for example, the running app executable or a read-only file), the app makes a temporary copy in its app-data folder and seeds that copy. The copy is removed when you clear the share or close the app; the original content is not changed. This fallback uses additional local disk space equal to the selected content.
 
 ## Privacy and networking
 
-Torrent Share hashes content locally. It does not send file contents to an app server; data is transferred only to peers over BitTorrent. A tracker receives your public IP address when contacted, and peers can see the IPs of other connected peers. Peer addresses receiving data are saved locally, indefinitely, in `peer-downloads.jsonl` under the per-user app-data folder; the Share tab shows the latest 100 and provides a copy-path button. Anyone who receives the magnet link may be able to access the content while you are seeding. DHT and four public trackers are enabled by default to make discovery work out of the box; DHT shares peer-discovery information publicly, and trackers can see your IP address. UPnP port forwarding is enabled by default to improve inbound peer connections when the router supports it; it can make TCP port 6881 reachable from the internet while seeding. Disable it in Settings if you do not want the app to ask your router to create a port mapping. Short magnet links omit tracker URLs and depend on DHT for discovery. The app does not create private/encrypted torrents or anonymize BitTorrent traffic. Share only content you have permission to distribute.
+Torrent Share hashes content locally. It does not send file contents to an app server; data is transferred only to peers over BitTorrent. A tracker receives your public IP address when contacted, and peers can see the IPs of other connected peers. Peer addresses for detected uploads are saved locally without automatic expiry in `peer-downloads.jsonl` under the per-user app-data folder; the Share tab shows the latest 100 and provides a copy-path button. Remove that log file yourself if you want to delete its history. Anyone who receives the magnet link or `.torrent` file may be able to access the content while you are seeding. DHT and four public trackers are enabled by default to make discovery work out of the box; DHT shares peer-discovery information publicly, and trackers can see your IP address. UPnP port forwarding is enabled by default to improve inbound peer connections when the router supports it; it can make TCP port 6881 reachable from the internet while seeding. Disable it in Settings if you do not want the app to ask your router to create a port mapping. Short magnet links omit tracker URLs and depend on DHT for discovery. The app does not create private/encrypted torrents or anonymize BitTorrent traffic. Share only content you have permission to distribute.
 
 Tracker-list downloads require HTTPS, reject redirects and non-public host addresses, and are limited to 2 MB. This restriction applies only to downloading a tracker list; custom tracker URLs can use HTTP, HTTPS, or UDP.
 
