@@ -1,6 +1,6 @@
 [package]
 name = "torrent-share"
-version = "0.1.0"
+version = "0.2.0"
 description = "A simple desktop app for creating and seeding torrents"
 authors = ["Torrent Share contributors"]
 edition = "2024"
@@ -19,5 +19,5 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 serde = { version = "1", features = ["derive"] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-tokio = { version = "1", features = ["net"] }
+tokio = { version = "1", features = ["net", "rt"] }
 url = "2"

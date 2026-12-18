@@ -7,7 +7,8 @@ use std::{
 };
 
 use librqbit::{
-    CreateTorrentOptions, ManagedTorrent, Session, SessionOptions, limits::LimitsConfig,
+    CreateTorrentOptions, ListenerOptions, ManagedTorrent, Session, SessionOptions,
+    limits::LimitsConfig,
 };
 use serde::Serialize;
 use tauri::{Manager, State};
@@ -34,6 +35,7 @@ struct ActiveShare {
 struct ShareSnapshot {
     name: String,
     magnet: String,
+    peer_port: Option<u16>,
     uploaded_bytes: u64,
     uploaded_human: String,
     total_bytes: u64,
@@ -43,6 +45,13 @@ struct ShareSnapshot {
     paused: bool,
     status_label: String,
     error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SourceInfo {
+    name: String,
+    size_bytes: u64,
+    size_human: String,
 }
 
 fn parse_tracker_list(input: &str) -> Result<Vec<String>, String> {
@@ -215,6 +224,7 @@ fn snapshot(share: &ActiveShare) -> ShareSnapshot {
     ShareSnapshot {
         name: share.name.clone(),
         magnet: share.magnet.clone(),
+        peer_port: share.session.announce_port(),
         uploaded_bytes: stats.uploaded_bytes,
         uploaded_human: format_bytes(stats.uploaded_bytes),
         total_bytes: stats.total_bytes,
@@ -243,6 +253,51 @@ fn validate_source(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn source_size(path: &Path) -> Result<u64, String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Ok(0);
+    }
+    if metadata.is_file() {
+        return Ok(metadata.len());
+    }
+    if !metadata.is_dir() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(path)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?
+    {
+        let entry = entry.map_err(|error| format!("Could not read folder entry: {error}"))?;
+        total = total
+            .checked_add(source_size(&entry.path())?)
+            .ok_or_else(|| "The selected content is too large to measure.".to_string())?;
+    }
+    Ok(total)
+}
+
+#[tauri::command]
+async fn get_source_info(source_path: String) -> Result<SourceInfo, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = PathBuf::from(source_path);
+        validate_source(&path)?;
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("Selected content")
+            .to_string();
+        let size_bytes = source_size(&path)?;
+        Ok(SourceInfo {
+            name,
+            size_bytes,
+            size_human: format_bytes(size_bytes),
+        })
+    })
+    .await
+    .map_err(|error| format!("Could not measure the selected content: {error}"))?
+}
+
 #[tauri::command]
 async fn parse_tracker_list_command(input: String) -> Result<Vec<String>, String> {
     parse_tracker_list(&input)
@@ -263,6 +318,7 @@ async fn create_share(
     peer_limit: usize,
     upload_limit_kib: u32,
     dht_enabled: bool,
+    upnp_enabled: bool,
     network_acknowledged: bool,
 ) -> Result<ShareSnapshot, String> {
     if !network_acknowledged {
@@ -307,6 +363,10 @@ async fn create_share(
     if !dht_enabled {
         session_options.dht = None;
     }
+    session_options.listen = Some(ListenerOptions {
+        enable_upnp_port_forwarding: upnp_enabled,
+        ..ListenerOptions::default()
+    });
     session_options.disable_local_service_discovery = true;
     session_options.peer_limit = Some(peer_limit);
     session_options.ratelimits = LimitsConfig {
@@ -392,6 +452,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             parse_tracker_list_command,
             fetch_tracker_list_command,
+            get_source_info,
             create_share,
             get_share_status,
             toggle_seeding,
@@ -403,8 +464,12 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_bytes, is_public_ip, parse_tracker_list, ratio_percent};
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use super::{format_bytes, is_public_ip, parse_tracker_list, ratio_percent, source_size};
+    use std::{
+        fs,
+        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     #[test]
     fn tracker_lists_trim_comments_and_deduplicate() {
@@ -439,6 +504,28 @@ mod tests {
         assert_eq!(ratio_percent(4_000_000_000, 2_000_000_000), 200.0);
         assert_eq!(ratio_percent(1_000_000_000, 2_000_000_000), 50.0);
         assert_eq!(ratio_percent(12, 0), 0.0);
+    }
+
+    #[test]
+    fn selected_folder_size_sums_nested_files() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "torrent-share-size-test-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(folder.join("nested")).expect("create test folder");
+        fs::write(folder.join("first.bin"), [1, 2, 3]).expect("write first file");
+        fs::write(folder.join("nested").join("second.bin"), [4, 5]).expect("write nested file");
+
+        assert_eq!(source_size(&folder).expect("measure folder"), 5);
+
+        fs::remove_file(folder.join("first.bin")).expect("remove first test file");
+        fs::remove_file(folder.join("nested").join("second.bin")).expect("remove nested test file");
+        fs::remove_dir(folder.join("nested")).expect("remove nested test folder");
+        fs::remove_dir(folder).expect("remove test folder");
     }
 
     #[test]

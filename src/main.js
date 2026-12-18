@@ -1,25 +1,26 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { isTrackerListAddress } from "./tracker-input.js";
 import "./style.css";
 
 const DEFAULT_TRACKER_LIST =
   "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt";
-const elements = Object.fromEntries(
-  [
-    "pick-file", "pick-folder", "selected-file", "selected-file-name", "selected-file-path",
-    "clear-selection", "tracker-count", "tracker-input", "add-tracker", "tracker-list",
-    "tracker-list-url", "import-trackers", "peer-limit", "upload-limit", "piece-length",
-    "enable-dht", "network-acknowledgment", "create-share", "form-message", "status-pill",
-    "empty-state", "share-status", "share-name", "magnet-link", "copy-magnet",
-    "copy-feedback", "uploaded-value", "uploaded-unit", "speed-value", "ratio-value",
-    "ratio-bar", "stop-share", "clear-share", "share-message",
-  ].map((id) => [id, document.getElementById(id)]),
-);
+const elementIds = [
+  "pick-file", "pick-folder", "selected-file", "selected-file-name", "selected-file-path",
+  "selected-file-size", "clear-selection", "tracker-input", "add-tracker", "tracker-list",
+  "tracker-list-url", "import-trackers", "peer-limit", "upload-limit", "piece-length",
+  "enable-dht", "enable-upnp", "network-acknowledgment", "create-share", "form-message",
+  "status-pill", "empty-state", "share-status", "share-name", "content-size", "peer-port", "magnet-link",
+  "copy-magnet", "copy-feedback", "uploaded-value", "speed-value", "ratio-value",
+  "ratio-bar", "stop-share", "clear-share", "share-message",
+];
+const elements = Object.fromEntries(elementIds.map((id) => [id, document.getElementById(id)]));
 
 let sourcePath = "";
 let trackerUrls = loadTrackers();
 let activeShare = false;
 let statusTimer;
+let sourceLookup = 0;
 
 function loadTrackers() {
   try {
@@ -36,6 +37,7 @@ function saveSettings() {
   localStorage.setItem("torrent-share.uploadLimit", elements["upload-limit"].value);
   localStorage.setItem("torrent-share.pieceLength", elements["piece-length"].value);
   localStorage.setItem("torrent-share.dht", String(elements["enable-dht"].checked));
+  localStorage.setItem("torrent-share.upnp", String(elements["enable-upnp"].checked));
   localStorage.setItem("torrent-share.trackerListUrl", elements["tracker-list-url"].value);
 }
 
@@ -44,11 +46,13 @@ function restoreSettings() {
   const uploadLimit = localStorage.getItem("torrent-share.uploadLimit");
   const pieceLength = localStorage.getItem("torrent-share.pieceLength");
   const dht = localStorage.getItem("torrent-share.dht");
+  const upnp = localStorage.getItem("torrent-share.upnp");
   const listUrl = localStorage.getItem("torrent-share.trackerListUrl");
   if (peerLimit) elements["peer-limit"].value = peerLimit;
   if (uploadLimit !== null) elements["upload-limit"].value = uploadLimit;
   if (pieceLength) elements["piece-length"].value = pieceLength;
   if (dht === "true") elements["enable-dht"].checked = true;
+  if (upnp !== null) elements["enable-upnp"].checked = upnp === "true";
   elements["tracker-list-url"].value = listUrl || DEFAULT_TRACKER_LIST;
 }
 
@@ -62,7 +66,6 @@ function basename(path) {
 }
 
 function renderTrackers() {
-  elements["tracker-count"].textContent = `${trackerUrls.length} ${trackerUrls.length === 1 ? "tracker" : "trackers"}`;
   elements["tracker-list"].replaceChildren();
   for (const [index, tracker] of trackerUrls.entries()) {
     const item = document.createElement("li");
@@ -88,41 +91,24 @@ function renderTrackers() {
 
 function updateCreateButton() {
   const discoveryAvailable = trackerUrls.length > 0 || elements["enable-dht"].checked;
-  const allowed =
+  elements["create-share"].disabled = !(
     sourcePath &&
     elements["network-acknowledgment"].checked &&
     discoveryAvailable &&
-    !activeShare;
-  elements["create-share"].disabled = !allowed;
+    !activeShare
+  );
 }
 
-async function chooseSource(directory) {
-  try {
-    const selection = await open({ directory, multiple: false });
-    if (typeof selection !== "string") return;
-    sourcePath = selection;
-    elements["selected-file-name"].textContent = basename(selection);
-    elements["selected-file-path"].textContent = selection;
-    elements["selected-file"].hidden = false;
-    showMessage("");
-    updateCreateButton();
-  } catch (error) {
-    showMessage(`Couldn't open the picker: ${error}`, "error");
+function setActiveTab(tabName, focusTab = false) {
+  for (const tab of document.querySelectorAll("[data-tab]")) {
+    const active = tab.dataset.tab === tabName;
+    tab.classList.toggle("is-active", active);
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    if (active && focusTab) tab.focus();
   }
-}
-
-async function addTrackers(input) {
-  try {
-    const parsed = await invoke("parse_tracker_list_command", { input });
-    const known = new Set(trackerUrls);
-    trackerUrls.push(...parsed.filter((tracker) => !known.has(tracker)));
-    saveSettings();
-    renderTrackers();
-    updateCreateButton();
-    elements["tracker-input"].value = "";
-    showMessage(`${parsed.length} tracker${parsed.length === 1 ? "" : "s"} checked.`, "success");
-  } catch (error) {
-    showMessage(String(error), "error");
+  for (const panel of document.querySelectorAll("[data-panel]")) {
+    panel.hidden = panel.dataset.panel !== tabName;
   }
 }
 
@@ -146,20 +132,22 @@ function renderStatus(snapshot) {
   elements["empty-state"].hidden = true;
   elements["share-status"].hidden = false;
   elements["share-name"].textContent = snapshot.name;
+  elements["content-size"].textContent = snapshot.total_human;
+  elements["peer-port"].textContent = snapshot.peer_port ? String(snapshot.peer_port) : "Unavailable";
+  elements["selected-file-size"].textContent = snapshot.total_human;
   elements["magnet-link"].value = snapshot.magnet;
   elements["uploaded-value"].textContent = snapshot.uploaded_human;
-  elements["uploaded-unit"].textContent = `of ${snapshot.total_human} total`;
   elements["speed-value"].textContent = snapshot.upload_speed;
   const ratio = Number(snapshot.ratio_percent) || 0;
   elements["ratio-value"].textContent = `${ratio.toFixed(1)}%`;
   elements["ratio-bar"].style.width = `${Math.min(ratio, 100)}%`;
   elements["ratio-bar"].classList.toggle("ratio-overflow", ratio > 100);
-  elements["stop-share"].textContent = snapshot.paused ? "Resume seeding" : "Stop seeding";
-  elements["stop-share"].classList.toggle("button-primary", snapshot.paused);
-  elements["stop-share"].classList.toggle("button-danger", !snapshot.paused);
-  elements["clear-share"].disabled = !snapshot.paused;
+  const paused = snapshot.paused;
+  elements["stop-share"].textContent = paused ? "Resume seeding" : "Stop seeding";
+  elements["stop-share"].classList.toggle("button-resume", paused);
+  elements["clear-share"].disabled = !paused;
   elements["share-message"].textContent = snapshot.error || "";
-  setStatus(snapshot.status_label, snapshot.error ? "error" : snapshot.paused ? "paused" : "live");
+  setStatus(snapshot.status_label, snapshot.error ? "error" : paused ? "paused" : "live");
 }
 
 async function refreshStatus() {
@@ -172,13 +160,97 @@ async function refreshStatus() {
   }
 }
 
+async function chooseSource(directory) {
+  try {
+    const selection = await open({ directory, multiple: false });
+    if (typeof selection !== "string") return;
+    sourcePath = selection;
+    const lookup = ++sourceLookup;
+    elements["selected-file-name"].textContent = basename(selection);
+    elements["selected-file-path"].textContent = selection;
+    elements["selected-file-size"].textContent = "Checking size…";
+    elements["selected-file"].hidden = false;
+    showMessage("");
+    updateCreateButton();
+    try {
+      const sourceInfo = await invoke("get_source_info", { sourcePath: selection });
+      if (lookup === sourceLookup && sourcePath === selection) {
+        elements["selected-file-name"].textContent = sourceInfo.name;
+        elements["selected-file-size"].textContent = sourceInfo.size_human;
+      }
+    } catch (error) {
+      if (lookup === sourceLookup) {
+        elements["selected-file-size"].textContent = "Size unavailable";
+        showMessage(`Couldn't calculate the content size: ${error}`, "error");
+      }
+    }
+  } catch (error) {
+    showMessage(`Couldn't open the picker: ${error}`, "error");
+  }
+}
+
+function appendTrackers(parsed) {
+  const known = new Set(trackerUrls);
+  const added = parsed.filter((tracker) => !known.has(tracker));
+  trackerUrls.push(...added);
+  saveSettings();
+  renderTrackers();
+  updateCreateButton();
+  return added.length;
+}
+
+async function addTrackerInput() {
+  const input = elements["tracker-input"].value.trim();
+  if (!input) {
+    showMessage("Paste a tracker URL or a .txt tracker-list link first.", "error");
+    return;
+  }
+  elements["add-tracker"].disabled = true;
+  try {
+    const parsed = isTrackerListAddress(input)
+      ? await invoke("fetch_tracker_list_command", { url: input })
+      : await invoke("parse_tracker_list_command", { input });
+    const added = appendTrackers(parsed);
+    elements["tracker-input"].value = "";
+    showMessage(
+      added === 0
+        ? "Those trackers are already in your list."
+        : `Added ${added} tracker${added === 1 ? "" : "s"}${isTrackerListAddress(input) ? " from the list" : ""}.`,
+      "success",
+    );
+  } catch (error) {
+    showMessage(String(error), "error");
+  } finally {
+    elements["add-tracker"].disabled = false;
+  }
+}
+
+async function importTrackers() {
+  elements["import-trackers"].disabled = true;
+  elements["import-trackers"].textContent = "Fetching…";
+  try {
+    const imported = await invoke("fetch_tracker_list_command", {
+      url: elements["tracker-list-url"].value,
+    });
+    const added = appendTrackers(imported);
+    showMessage(
+      added ? `Added ${added} tracker${added === 1 ? "" : "s"}.` : "Those trackers are already in your list.",
+      "success",
+    );
+  } catch (error) {
+    showMessage(String(error), "error");
+  } finally {
+    elements["import-trackers"].disabled = false;
+    elements["import-trackers"].textContent = "Fetch list";
+  }
+}
+
 async function createShare() {
   if (!sourcePath) return;
   activeShare = true;
   updateCreateButton();
-  elements["create-share"].querySelector("span").textContent = "Hashing files locally…";
-  elements["create-share"].disabled = true;
-  showMessage("Creating the torrent and checking your files. Large folders can take a while.");
+  elements["create-share"].querySelector("span").textContent = "Checking files…";
+  showMessage("Checking and hashing your files on this device. Large folders can take a while.");
   setStatus("Preparing", "working");
   try {
     const snapshot = await invoke("create_share", {
@@ -188,10 +260,11 @@ async function createShare() {
       peerLimit: Number(elements["peer-limit"].value),
       uploadLimitKib: Number(elements["upload-limit"].value),
       dhtEnabled: elements["enable-dht"].checked,
+      upnpEnabled: elements["enable-upnp"].checked,
       networkAcknowledged: elements["network-acknowledgment"].checked,
     });
     renderStatus(snapshot);
-    showMessage("Your torrent is ready. Copy the magnet link to share it.", "success");
+    showMessage("Your torrent is ready. Copy the magnet link to your friend.", "success");
     clearInterval(statusTimer);
     statusTimer = setInterval(refreshStatus, 1000);
   } catch (error) {
@@ -206,8 +279,7 @@ async function createShare() {
 
 async function toggleSeeding() {
   try {
-    const snapshot = await invoke("toggle_seeding");
-    renderStatus(snapshot);
+    renderStatus(await invoke("toggle_seeding"));
   } catch (error) {
     elements["share-message"].textContent = String(error);
   }
@@ -234,48 +306,66 @@ elements["pick-file"].addEventListener("click", () => chooseSource(false));
 elements["pick-folder"].addEventListener("click", () => chooseSource(true));
 elements["clear-selection"].addEventListener("click", () => {
   sourcePath = "";
+  sourceLookup += 1;
   elements["selected-file"].hidden = true;
   elements["network-acknowledgment"].checked = false;
   updateCreateButton();
 });
-elements["add-tracker"].addEventListener("click", () => addTrackers(elements["tracker-input"].value));
+elements["add-tracker"].addEventListener("click", addTrackerInput);
 elements["tracker-input"].addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     event.preventDefault();
-    addTrackers(elements["tracker-input"].value);
+    addTrackerInput();
   }
 });
-elements["import-trackers"].addEventListener("click", async () => {
-  elements["import-trackers"].disabled = true;
-  elements["import-trackers"].textContent = "Fetching…";
-  try {
-    const imported = await invoke("fetch_tracker_list_command", { url: elements["tracker-list-url"].value });
-    const known = new Set(trackerUrls);
-    trackerUrls.push(...imported.filter((tracker) => !known.has(tracker)));
-    saveSettings();
-    renderTrackers();
-    updateCreateButton();
-    showMessage(`Imported ${imported.length} tracker${imported.length === 1 ? "" : "s"}.`, "success");
-  } catch (error) {
-    showMessage(String(error), "error");
-  } finally {
-    elements["import-trackers"].disabled = false;
-    elements["import-trackers"].textContent = "Import list";
-  }
-});
+elements["import-trackers"].addEventListener("click", importTrackers);
 elements["create-share"].addEventListener("click", createShare);
 elements["stop-share"].addEventListener("click", toggleSeeding);
 elements["clear-share"].addEventListener("click", clearShare);
 elements["copy-magnet"].addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(elements["magnet-link"].value);
-    elements["copy-feedback"].textContent = "Copied to clipboard";
+    elements["copy-feedback"].textContent = "Copied";
   } catch {
     elements["magnet-link"].select();
     elements["copy-feedback"].textContent = "Link selected — copy it with Ctrl+C";
   }
 });
-for (const control of ["peer-limit", "upload-limit", "piece-length", "enable-dht", "tracker-list-url"]) {
+
+for (const tab of document.querySelectorAll("[data-tab]")) {
+  tab.addEventListener("click", () => setActiveTab(tab.dataset.tab));
+  tab.addEventListener("keydown", (event) => {
+    const tabs = [...document.querySelectorAll("[data-tab]")];
+    const current = tabs.indexOf(tab);
+    const next = event.key === "ArrowRight" ? (current + 1) % tabs.length
+      : event.key === "ArrowLeft" ? (current + tabs.length - 1) % tabs.length
+        : event.key === "Home" ? 0
+          : event.key === "End" ? tabs.length - 1
+            : -1;
+    if (next >= 0) {
+      event.preventDefault();
+      setActiveTab(tabs[next].dataset.tab, true);
+    }
+  });
+}
+
+for (const tipButton of document.querySelectorAll(".tip-trigger")) {
+  tipButton.addEventListener("click", () => {
+    const tip = document.getElementById(tipButton.getAttribute("aria-controls"));
+    const shouldShow = tip.hidden;
+    for (const other of document.querySelectorAll(".setting-tip")) other.hidden = true;
+    for (const other of document.querySelectorAll(".tip-trigger")) other.setAttribute("aria-expanded", "false");
+    tip.hidden = !shouldShow;
+    tipButton.setAttribute("aria-expanded", String(shouldShow));
+  });
+}
+document.addEventListener("click", (event) => {
+  if (event.target.closest(".setting-label-row, .toggle-setting")) return;
+  for (const tip of document.querySelectorAll(".setting-tip")) tip.hidden = true;
+  for (const button of document.querySelectorAll(".tip-trigger")) button.setAttribute("aria-expanded", "false");
+});
+
+for (const control of ["peer-limit", "upload-limit", "piece-length", "enable-dht", "enable-upnp", "tracker-list-url"]) {
   elements[control].addEventListener("change", () => {
     saveSettings();
     updateCreateButton();
