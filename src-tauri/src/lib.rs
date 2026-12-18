@@ -29,6 +29,15 @@ struct ActiveShare {
     torrent: Arc<ManagedTorrent>,
     magnet: String,
     name: String,
+    staged_source: Option<PathBuf>,
+}
+
+impl Drop for ActiveShare {
+    fn drop(&mut self) {
+        if let Some(path) = self.staged_source.take() {
+            let _ = remove_staged_source(&path);
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -285,6 +294,94 @@ fn validate_source(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn paths_refer_to_same_file(source: &Path, running_executable: &Path) -> Result<bool, String> {
+    let source = std::fs::canonicalize(source)
+        .map_err(|error| format!("Could not resolve the selected file: {error}"))?;
+    let running_executable = std::fs::canonicalize(running_executable)
+        .map_err(|error| format!("Could not resolve the running executable: {error}"))?;
+    #[cfg(windows)]
+    {
+        Ok(source
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&running_executable.to_string_lossy()))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(source == running_executable)
+    }
+}
+
+fn stage_running_executable(
+    source: &Path,
+    running_executable: &Path,
+    staging_root: &Path,
+) -> Result<Option<PathBuf>, String> {
+    if !paths_refer_to_same_file(source, running_executable)? {
+        return Ok(None);
+    }
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| format!("Could not create a temporary share copy: {error}"))?
+        .as_nanos();
+    let staging_dir = staging_root.join(format!("{}-{timestamp}", std::process::id()));
+    std::fs::create_dir_all(&staging_dir)
+        .map_err(|error| format!("Could not create a temporary share folder: {error}"))?;
+    let staged_source = staging_dir.join(
+        source
+            .file_name()
+            .ok_or_else(|| "The selected executable has no file name.".to_string())?,
+    );
+    if let Err(error) = std::fs::copy(source, &staged_source) {
+        let _ = std::fs::remove_dir(&staging_dir);
+        return Err(format!(
+            "Could not make a temporary copy of the running app: {error}"
+        ));
+    }
+    let mut permissions = match std::fs::metadata(&staged_source) {
+        Ok(metadata) => metadata.permissions(),
+        Err(error) => {
+            let _ = remove_staged_source(&staged_source);
+            return Err(format!(
+                "Could not prepare the temporary share copy: {error}"
+            ));
+        }
+    };
+    permissions.set_readonly(false);
+    if let Err(error) = std::fs::set_permissions(&staged_source, permissions) {
+        let _ = remove_staged_source(&staged_source);
+        return Err(format!(
+            "Could not prepare the temporary share copy: {error}"
+        ));
+    }
+    Ok(Some(staged_source))
+}
+
+fn remove_staged_source(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "Could not remove temporary share copy {}: {error}",
+                path.display()
+            ));
+        }
+    }
+    if let Some(directory) = path.parent() {
+        match std::fs::remove_dir(directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "Could not remove temporary share folder {}: {error}",
+                    directory.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn source_size(path: &Path) -> Result<u64, String> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
@@ -419,23 +516,42 @@ async fn create_share(
         .and_then(|value| value.to_str())
         .unwrap_or("Shared files")
         .to_string();
-    let (created, torrent) = session
+    let running_executable = std::env::current_exe()
+        .map_err(|error| format!("Could not locate the running app: {error}"))?;
+    let staged_source =
+        stage_running_executable(&path, &running_executable, &data_dir.join("staged-shares"))?;
+    let source_to_seed = staged_source.as_deref().unwrap_or(&path);
+    let created_torrent = session
         .create_and_serve_torrent(
-            &path,
+            source_to_seed,
             CreateTorrentOptions {
                 name: None,
                 trackers,
                 piece_length: Some(piece_length),
             },
         )
-        .await
-        .map_err(|error| format!("Could not create or start the torrent: {error:#}"))?;
+        .await;
+    let (created, torrent) = match created_torrent {
+        Ok(created_torrent) => created_torrent,
+        Err(error) => {
+            session.stop().await;
+            let error = format!("Could not create or start the torrent: {error:#}");
+            if let Some(staged_source) = &staged_source {
+                return match remove_staged_source(staged_source) {
+                    Ok(()) => Err(error),
+                    Err(cleanup_error) => Err(format!("{error}; {cleanup_error}")),
+                };
+            }
+            return Err(error);
+        }
+    };
     let magnet = magnet_link(created.as_magnet(), compact_magnet);
     let share = ActiveShare {
         session,
         torrent,
         magnet,
         name,
+        staged_source,
     };
     let result = snapshot(&share);
     *active = Some(share);
@@ -478,6 +594,9 @@ async fn clear_share(state: State<'_, AppState>) -> Result<(), String> {
     let mut active = state.share.lock().await;
     if let Some(share) = active.take() {
         share.session.stop().await;
+        if let Some(staged_source) = &share.staged_source {
+            remove_staged_source(staged_source)?;
+        }
     }
     Ok(())
 }
@@ -503,7 +622,8 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_bytes, is_public_ip, magnet_link, parse_tracker_list, ratio_percent, source_size,
+        format_bytes, is_public_ip, magnet_link, parse_tracker_list, paths_refer_to_same_file,
+        ratio_percent, remove_staged_source, source_size, stage_running_executable,
     };
     use std::{
         fs,
@@ -578,6 +698,71 @@ mod tests {
         fs::remove_file(folder.join("nested").join("second.bin")).expect("remove nested test file");
         fs::remove_dir(folder.join("nested")).expect("remove nested test folder");
         fs::remove_dir(folder).expect("remove test folder");
+    }
+
+    #[test]
+    fn running_executable_is_staged_with_original_name_and_content() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "torrent-share-stage-test-{}-{unique}",
+            std::process::id()
+        ));
+        let staging_root = root.join("staging");
+        fs::create_dir_all(&root).expect("create test folder");
+        let executable = root.join("Torrent-Share.exe");
+        fs::write(&executable, b"running executable bytes").expect("write test executable");
+
+        assert!(paths_refer_to_same_file(&executable, &executable).expect("compare paths"));
+        let staged = stage_running_executable(&executable, &executable, &staging_root)
+            .expect("stage executable")
+            .expect("running executable must be staged");
+        assert_eq!(
+            staged.file_name(),
+            executable.file_name(),
+            "torrent keeps the original executable name"
+        );
+        assert_ne!(staged, executable);
+        assert_eq!(
+            fs::read(&staged).expect("read staged copy"),
+            fs::read(&executable).expect("read original")
+        );
+        assert!(executable.exists());
+        remove_staged_source(&staged).expect("remove staged copy");
+        assert!(!staged.exists());
+        fs::remove_dir(staging_root).expect("remove staging root");
+        fs::remove_file(executable).expect("remove test executable");
+        fs::remove_dir(root).expect("remove test folder");
+    }
+
+    #[test]
+    fn ordinary_files_are_not_staged() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "torrent-share-no-stage-test-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create test folder");
+        let source = root.join("document.txt");
+        let executable = root.join("torrent-share.exe");
+        fs::write(&source, b"ordinary file").expect("write source");
+        fs::write(&executable, b"not the selected file").expect("write executable");
+
+        assert!(!paths_refer_to_same_file(&source, &executable).expect("compare paths"));
+        assert!(
+            stage_running_executable(&source, &executable, &root.join("staging"))
+                .expect("check staging")
+                .is_none()
+        );
+
+        fs::remove_file(source).expect("remove source");
+        fs::remove_file(executable).expect("remove executable");
+        fs::remove_dir(root).expect("remove test folder");
     }
 
     #[test]

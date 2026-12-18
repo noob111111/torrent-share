@@ -49,6 +49,8 @@ The app handles one share at a time. Tracker URLs and settings are stored in the
 
 The Share tab lists connected peer IP addresses and ports while the torrent is active. If enabled in Settings, a short magnet link omits trackers and relies on DHT, which must also be enabled in the downloader's client.
 
+If you select the running portable Torrent Share executable itself, the app makes a temporary writable copy in its app-data folder and seeds that copy to avoid Windows' executable file lock. The copy is removed when you clear the share or close the app; the original executable is not modified.
+
 ## Privacy and networking
 
 Torrent Share hashes content locally. It does not send file contents to an app server; data is transferred only to peers over BitTorrent. A tracker receives your public IP address when contacted, and peers can see the IPs of other connected peers. The app shows connected peer addresses locally while seeding. Anyone who receives the magnet link may be able to access the content while you are seeding. DHT is disabled by default; enabling it shares peer-discovery information with the DHT network. UPnP port forwarding is enabled by default to improve inbound peer connections when the router supports it; it can make the torrent listening port reachable from the internet while seeding. Disable it in Settings if you do not want the app to ask your router to create a port mapping. Short magnet links omit tracker URLs and depend on DHT for discovery. The app does not create private/encrypted torrents or anonymize BitTorrent traffic. Share only content you have permission to distribute.
