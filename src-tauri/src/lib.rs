@@ -78,15 +78,34 @@ struct PeerSnapshot {
 struct PeerDownloadLogEntry {
     timestamp_unix_ms: u64,
     address: String,
+    #[serde(default)]
+    ip: String,
     torrent_name: String,
     uploaded_bytes: u64,
+}
+
+#[derive(Clone, Serialize)]
+struct PeerDownloadPeer {
+    ip: String,
+    latest_address: String,
+    record_count: usize,
+    uploaded_bytes: u64,
+    last_seen_unix_ms: u64,
 }
 
 #[derive(Serialize)]
 struct PeerDownloadLogSnapshot {
     entries: Vec<PeerDownloadLogEntry>,
+    peers: Vec<PeerDownloadPeer>,
     total_entries: usize,
     path: String,
+}
+
+fn peer_ip(address: &str) -> String {
+    address
+        .parse::<SocketAddr>()
+        .map(|socket| socket.ip().to_string())
+        .unwrap_or_else(|_| address.to_string())
 }
 
 #[derive(Serialize)]
@@ -370,6 +389,7 @@ fn start_peer_logger(
                 let entry = PeerDownloadLogEntry {
                     timestamp_unix_ms,
                     address: address.clone(),
+                    ip: peer_ip(&address),
                     torrent_name: torrent_name.clone(),
                     uploaded_bytes,
                 };
@@ -393,6 +413,7 @@ fn read_peer_download_log(path: &Path) -> Result<PeerDownloadLogSnapshot, String
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(PeerDownloadLogSnapshot {
                 entries: Vec::new(),
+                peers: Vec::new(),
                 total_entries: 0,
                 path: path.display().to_string(),
             });
@@ -405,20 +426,49 @@ fn read_peer_download_log(path: &Path) -> Result<PeerDownloadLogSnapshot, String
         }
     };
     let mut entries = std::collections::VecDeque::with_capacity(100);
+    let mut peers = std::collections::HashMap::<String, PeerDownloadPeer>::new();
     let mut total_entries = 0usize;
     for (index, line) in std::io::BufReader::new(file).lines().enumerate() {
         let line =
             line.map_err(|error| format!("Could not read peer log line {}: {error}", index + 1))?;
-        let entry: PeerDownloadLogEntry = serde_json::from_str(&line)
+        let mut entry: PeerDownloadLogEntry = serde_json::from_str(&line)
             .map_err(|error| format!("Could not parse peer log line {}: {error}", index + 1))?;
+        if entry.ip.is_empty() {
+            entry.ip = peer_ip(&entry.address);
+        }
         total_entries = total_entries.saturating_add(1);
+        peers
+            .entry(entry.ip.clone())
+            .and_modify(|peer| {
+                peer.record_count = peer.record_count.saturating_add(1);
+                peer.uploaded_bytes = peer.uploaded_bytes.saturating_add(entry.uploaded_bytes);
+                if entry.timestamp_unix_ms >= peer.last_seen_unix_ms {
+                    peer.latest_address.clone_from(&entry.address);
+                    peer.last_seen_unix_ms = entry.timestamp_unix_ms;
+                }
+            })
+            .or_insert_with(|| PeerDownloadPeer {
+                ip: entry.ip.clone(),
+                latest_address: entry.address.clone(),
+                record_count: 1,
+                uploaded_bytes: entry.uploaded_bytes,
+                last_seen_unix_ms: entry.timestamp_unix_ms,
+            });
         if entries.len() == 100 {
             entries.pop_front();
         }
         entries.push_back(entry);
     }
+    let mut peers: Vec<_> = peers.into_values().collect();
+    peers.sort_by(|left, right| {
+        right
+            .last_seen_unix_ms
+            .cmp(&left.last_seen_unix_ms)
+            .then_with(|| left.ip.cmp(&right.ip))
+    });
     Ok(PeerDownloadLogSnapshot {
         entries: entries.into_iter().rev().collect(),
+        peers,
         total_entries,
         path: path.display().to_string(),
     })
@@ -921,7 +971,7 @@ pub fn run() {
 mod tests {
     use super::{
         PeerDownloadLogEntry, append_peer_download_log_entry, format_bytes, is_public_ip,
-        magnet_link, parse_tracker_list, paths_refer_to_same_file, ratio_percent,
+        magnet_link, parse_tracker_list, paths_refer_to_same_file, peer_ip, ratio_percent,
         read_peer_download_log, remove_staged_source, source_size, stage_source_for_seeding,
     };
     use std::{
@@ -1002,9 +1052,15 @@ mod tests {
             std::process::id()
         ));
         for index in 0..105 {
+            let address = match index % 3 {
+                0 => format!("192.0.2.1:{}", 6881 + index),
+                1 => "203.0.113.8:6881".to_string(),
+                _ => "[2001:db8::1]:6881".to_string(),
+            };
             let entry = PeerDownloadLogEntry {
                 timestamp_unix_ms: index,
-                address: format!("192.0.2.{index}:6881"),
+                ip: peer_ip(&address),
+                address,
                 torrent_name: "test file".to_string(),
                 uploaded_bytes: index,
             };
@@ -1015,8 +1071,41 @@ mod tests {
         assert_eq!(log.entries.len(), 100);
         assert_eq!(log.entries[0].timestamp_unix_ms, 104);
         assert_eq!(log.entries[99].timestamp_unix_ms, 5);
+        assert_eq!(log.peers.len(), 3);
+        assert_eq!(log.peers[0].ip, "2001:db8::1");
+        assert_eq!(log.peers[0].record_count, 35);
+        assert_eq!(log.peers[0].last_seen_unix_ms, 104);
+        assert_eq!(log.peers[1].ip, "203.0.113.8");
+        assert_eq!(log.peers[2].ip, "192.0.2.1");
 
         fs::remove_file(path).expect("remove test log");
+    }
+
+    #[test]
+    fn peer_log_groups_legacy_records_by_ip_without_port() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "torrent-share-peer-log-legacy-test-{}-{unique}.jsonl",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            "{\"timestamp_unix_ms\":1,\"address\":\"192.0.2.9:6881\",\"torrent_name\":\"first\",\"uploaded_bytes\":10}\n\
+             {\"timestamp_unix_ms\":2,\"address\":\"192.0.2.9:51234\",\"torrent_name\":\"second\",\"uploaded_bytes\":20}\n",
+        )
+        .expect("write legacy entries");
+
+        let log = read_peer_download_log(&path).expect("read legacy peer log");
+        assert_eq!(log.peers.len(), 1);
+        assert_eq!(log.peers[0].ip, "192.0.2.9");
+        assert_eq!(log.peers[0].record_count, 2);
+        assert_eq!(log.peers[0].uploaded_bytes, 30);
+        assert_eq!(log.peers[0].latest_address, "192.0.2.9:51234");
+
+        fs::remove_file(path).expect("remove legacy test log");
     }
 
     #[test]

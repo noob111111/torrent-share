@@ -126,22 +126,25 @@
               </div>
             </section>
           </div>
-          <section class="download-log-card" aria-labelledby="download-log-heading">
-            <div class="peer-heading-row download-log-heading">
-              <div>
-                <h2 id="download-log-heading">Peer download log</h2>
-                <p>Saved on this computer as soon as a peer receives data, including quick downloads. The list shows the latest 100 records.</p>
-              </div>
+          <details class="download-log-card" id="download-log-details">
+            <summary class="download-log-summary">
+              <span class="download-log-summary-copy">
+                <strong id="download-log-heading">Peer download log</strong>
+                <small>Saved peer IPs · names · groups</small>
+              </span>
               <span class="peer-count" id="download-log-count">0</span>
+            </summary>
+            <div class="download-log-content">
+              <p class="download-log-note">IP addresses are saved on this computer when data is uploaded. Give an IP a name, and enter the same group for different addresses belonging to one person.</p>
+              <div class="log-location-row">
+                <code id="download-log-path">Loading log location…</code>
+                <button class="text-button" id="copy-log-path" type="button">Copy path</button>
+              </div>
+              <p class="peer-empty" id="download-log-empty">No peer uploads recorded yet.</p>
+              <div class="download-log-list" id="download-log-list" aria-label="Saved peer IP addresses"></div>
+              <p class="share-message" id="download-log-message" role="status" aria-live="polite"></p>
             </div>
-            <div class="log-location-row">
-              <code id="download-log-path">Loading log location…</code>
-              <button class="text-button" id="copy-log-path" type="button">Copy path</button>
-            </div>
-            <p class="peer-empty" id="download-log-empty">No peer uploads recorded yet.</p>
-            <ul class="download-log-list" id="download-log-list" aria-label="Saved peer download records"></ul>
-            <p class="share-message" id="download-log-message" role="status" aria-live="polite"></p>
-          </section>
+          </details>
           <p class="bottom-note">Keep Torrent Share open while your friend downloads.</p>
         </section>
 

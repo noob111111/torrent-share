@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { isTrackerListAddress } from "./tracker-input.js";
+import { groupPeerRows } from "./peer-log.js";
 import "./style.css";
 
 const DEFAULT_TRACKER_LIST =
@@ -18,19 +19,31 @@ const elementIds = [
   "enable-dht", "enable-upnp", "network-acknowledgment", "create-share", "form-message",
   "status-pill", "empty-state", "share-status", "share-name", "content-size", "peer-port", "magnet-link",
   "peer-count", "peer-empty", "peer-list", "compact-magnet", "compact-requirement",
-  "download-log-count", "download-log-path", "copy-log-path", "download-log-empty",
+  "download-log-details", "download-log-count", "download-log-path", "copy-log-path", "download-log-empty",
   "download-log-list", "download-log-message",
   "copy-magnet", "copy-feedback", "save-torrent", "torrent-feedback", "check-progress",
   "check-progress-value", "check-progress-bar", "uploaded-value", "speed-value", "ratio-value",
   "ratio-bar", "stop-share", "clear-share", "share-message",
 ];
 const elements = Object.fromEntries(elementIds.map((id) => [id, document.getElementById(id)]));
+elements["download-log-details"].open = false;
 
 let sourcePath = "";
 let trackerUrls = loadTrackers();
 let activeShare = false;
 let statusTimer;
 let sourceLookup = 0;
+let peerLabels = loadPeerLabels();
+let peerDownloadLog;
+
+function loadPeerLabels() {
+  try {
+    const saved = JSON.parse(localStorage.getItem("torrent-share.peerLabels") || "{}");
+    return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+  } catch {
+    return {};
+  }
+}
 
 function loadTrackers() {
   const savedTrackers = localStorage.getItem("torrent-share.trackers");
@@ -193,27 +206,67 @@ function renderStatus(snapshot) {
 }
 
 function renderPeerDownloadLog(log) {
-  elements["download-log-count"].textContent = String(log.total_entries);
+  peerDownloadLog = log;
+  elements["download-log-count"].textContent =
+    `${log.peers.length} IP${log.peers.length === 1 ? "" : "s"} · ${log.total_entries} uploads`;
   elements["download-log-path"].textContent = log.path;
   elements["download-log-list"].replaceChildren();
-  elements["download-log-empty"].hidden = log.entries.length > 0;
-  for (const entry of log.entries) {
-    const item = document.createElement("li");
-    item.className = "download-log-item";
-    const address = document.createElement("span");
-    address.className = "download-log-address";
-    address.textContent = entry.address;
-    const name = document.createElement("span");
-    name.className = "download-log-name";
-    name.textContent = `${entry.torrent_name} · ${formatBytes(entry.uploaded_bytes)} observed`;
-    name.title = name.textContent;
-    const time = document.createElement("time");
-    time.className = "download-log-time";
-    time.dateTime = new Date(entry.timestamp_unix_ms).toISOString();
-    time.textContent = new Date(entry.timestamp_unix_ms).toLocaleString();
-    item.append(address, name, time);
-    elements["download-log-list"].append(item);
+  elements["download-log-empty"].hidden = log.peers.length > 0;
+  for (const group of groupPeerRows(log.peers, peerLabels)) {
+    const section = document.createElement("section");
+    section.className = "download-log-group";
+    const heading = document.createElement("h3");
+    heading.textContent = group.name || "Other IPs";
+    section.append(heading);
+    for (const peer of group.peers) {
+      const item = document.createElement("div");
+      item.className = "download-log-item";
+      const address = document.createElement("code");
+      address.className = "download-log-address";
+      address.textContent = peer.ip;
+      address.title = peer.latest_address;
+
+      const name = document.createElement("input");
+      name.type = "text";
+      name.maxLength = 80;
+      name.placeholder = "Name this IP";
+      name.setAttribute("aria-label", `Name for IP ${peer.ip}`);
+      name.value = peer.name;
+      name.addEventListener("change", () => updatePeerLabel(peer.ip, "name", name.value));
+
+      const groupInput = document.createElement("input");
+      groupInput.type = "text";
+      groupInput.maxLength = 80;
+      groupInput.placeholder = "Group (optional)";
+      groupInput.setAttribute("aria-label", `Group for IP ${peer.ip}`);
+      groupInput.value = peer.group;
+      groupInput.addEventListener("change", () => updatePeerLabel(peer.ip, "group", groupInput.value));
+
+      const stats = document.createElement("span");
+      stats.className = "download-log-stats";
+      const amount = document.createElement("span");
+      amount.textContent =
+        `${formatBytes(peer.uploaded_bytes)} observed · ${peer.record_count} upload${peer.record_count === 1 ? "" : "s"}`;
+      const lastSeen = document.createElement("time");
+      lastSeen.dateTime = new Date(peer.last_seen_unix_ms).toISOString();
+      lastSeen.textContent = new Date(peer.last_seen_unix_ms).toLocaleString();
+      stats.append(amount, lastSeen);
+      item.append(address, name, groupInput, stats);
+      section.append(item);
+    }
+    elements["download-log-list"].append(section);
   }
+}
+
+function updatePeerLabel(ip, field, value) {
+  const annotation = { ...(peerLabels[ip] || {}) };
+  const normalized = value.trim();
+  if (normalized) annotation[field] = normalized;
+  else delete annotation[field];
+  if (annotation.name || annotation.group) peerLabels[ip] = annotation;
+  else delete peerLabels[ip];
+  localStorage.setItem("torrent-share.peerLabels", JSON.stringify(peerLabels));
+  if (peerDownloadLog) renderPeerDownloadLog(peerDownloadLog);
 }
 
 async function refreshStatus() {
