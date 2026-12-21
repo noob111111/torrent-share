@@ -1,6 +1,6 @@
 [package]
 name = "torrent-share"
-version = "0.3.4"
+version = "0.3.5"
 description = "A simple desktop app for creating and seeding torrents"
 authors = ["Torrent Share contributors"]
 edition = "2024"
@@ -14,6 +14,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 librqbit = "9.1"
+librqbit-bencode = "9.1"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }

@@ -6,6 +6,7 @@ A local-first desktop app for creating a torrent from a file or folder, sharing 
 
 - Create and seed a torrent from a file or folder, with local content-size and file-check progress.
 - Share either a magnet link or a downloadable `.torrent` file.
+- Drag one file or folder onto the Share tab to select it.
 - Configure individual trackers or import a plain-text tracker list. The default setup includes four public trackers, DHT, local peer discovery, UPnP, and TCP port 6881 to help peers find and connect to each other.
 - See current peer addresses, upload speed, total uploaded data, and upload ratio.
 - Keep a local JSON Lines log of peer addresses that receive data. The log survives app restarts and share clearing.
@@ -48,7 +49,7 @@ npm.cmd test
 
 ## Using the app
 
-1. Pick a file or folder. Its total size is shown before you create the torrent. Files are hashed and served in place; Torrent Share does not copy their contents to a server.
+1. Pick a file or folder, or drag one onto the Share tab. Its total size is shown before you create the torrent. Files are hashed and served in place; Torrent Share does not copy their contents to a server.
 2. In **Settings**, add tracker URLs individually or paste a plain-text HTTPS `.txt` list URL into the tracker field to fetch and add its tracker URLs separately. The default list address is the `trackers_best.txt` list published by ngosang.
 3. Configure peer connections, upload speed cap, piece size, DHT discovery, optional UPnP port forwarding, and optionally a short magnet link. Open a setting’s **i** button for a detailed explanation of speed, network exposure, and tradeoffs. A short link omits trackers and therefore requires DHT support on both sides.
 4. Read and accept the network visibility notice, then create the torrent. Copy the magnet link or save a `.torrent` file to share it.
@@ -71,6 +72,7 @@ Tracker-list downloads require HTTPS, reject redirects and non-public host addre
 ## Implementation notes
 
 - `librqbit` creates the torrent and starts the seeder from the selected path. Unlike libtorrent's `seed_mode`, librqbit opens the selected data in read/write mode; Torrent Share stages a temporary local copy when that open would fail.
+- librqbit 9.1.0 can append an extra SHA-1 piece hash when the total content size is an exact multiple of the chosen piece size. Torrent Share removes hashes beyond the content-derived piece count before seeding and exporting the torrent, so libtorrent-based clients accept the metadata.
 - Upload speed, cumulative uploaded bytes, content size, and share ratio are read from live torrent statistics. The ratio is `uploaded bytes / total content bytes × 100`; zero-size content reports 0%.
 - If a downloader remains at “requesting info,” make sure the app is actively seeding, the complete magnet link or `.torrent` file was shared, the TCP peer port 6881 is not in use by another app, and Torrent Share is allowed through the firewall. UPnP can help with incoming connections but cannot overcome every VPN, NAT, or firewall configuration.
 - The UI polls status once per second. It needs to remain open while the share is active.

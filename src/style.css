@@ -65,6 +65,7 @@ h1, h2, h3, p { margin-top: 0; }
 .share-layout { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(300px, .75fr); align-items: start; gap: 13px; }
 .content-card, .status-card, .settings-card, .help-card, .download-log-card { border: 1px solid var(--line); border-radius: 12px; background: linear-gradient(145deg, rgba(29,32,26,.98), rgba(24,27,22,.98)); }
 .content-card { padding: 22px; }
+.content-card.is-drag-over { border-color: #9bb957; box-shadow: 0 0 0 2px rgba(164,196,91,.16); }
 .status-card { padding: 19px; }
 .section-title { display: flex; align-items: flex-start; gap: 11px; }
 .section-doodle { display: grid; width: 28px; height: 28px; flex: 0 0 auto; place-items: center; border: 1px solid #424a35; border-radius: 8px 8px 8px 2px; background: #24291f; color: var(--lime); font-family: Consolas, monospace; font-size: 9px; font-weight: 700; }
@@ -78,6 +79,8 @@ h1, h2, h3, p { margin-top: 0; }
 .picker-button > span:last-child { display: grid; gap: 4px; }
 .picker-button strong { font-size: 10px; font-weight: 680; }
 .picker-button small { color: var(--muted); font-size: 9px; }
+.drop-hint { display: flex; justify-content: center; gap: 6px; margin: 10px 0 0; color: var(--subtle); font-size: 9px; }
+.drop-hint span { color: var(--lime); }
 .selected-file { display: flex; align-items: center; gap: 9px; margin-top: 12px; padding: 10px 11px; border: 1px solid #3b4630; border-radius: 8px; background: #20261b; }
 .file-dot { color: var(--lime); font-size: 20px; line-height: 1; }
 .selected-file-copy { display: grid; min-width: 0; flex: 1; gap: 3px; }

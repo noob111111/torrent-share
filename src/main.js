@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { isTrackerListAddress } from "./tracker-input.js";
 import { groupPeerRows } from "./peer-log.js";
 import "./style.css";
@@ -13,7 +14,7 @@ const DEFAULT_TRACKERS = [
   "udp://exodus.desync.com:6969/announce",
 ];
 const elementIds = [
-  "pick-file", "pick-folder", "selected-file", "selected-file-name", "selected-file-path",
+  "pick-file", "pick-folder", "content-card", "panel-share", "selected-file", "selected-file-name", "selected-file-path",
   "selected-file-size", "clear-selection", "tracker-input", "add-tracker", "tracker-list",
   "tracker-list-url", "import-trackers", "peer-limit", "upload-limit", "piece-length",
   "enable-dht", "enable-upnp", "network-acknowledgment", "create-share", "form-message",
@@ -291,29 +292,55 @@ async function chooseSource(directory) {
   try {
     const selection = await open({ directory, multiple: false });
     if (typeof selection !== "string") return;
-    sourcePath = selection;
-    const lookup = ++sourceLookup;
-    elements["selected-file-name"].textContent = basename(selection);
-    elements["selected-file-path"].textContent = selection;
-    elements["selected-file-size"].textContent = "Checking size…";
-    elements["selected-file"].hidden = false;
-    showMessage("");
-    updateCreateButton();
-    try {
-      const sourceInfo = await invoke("get_source_info", { sourcePath: selection });
-      if (lookup === sourceLookup && sourcePath === selection) {
-        elements["selected-file-name"].textContent = sourceInfo.name;
-        elements["selected-file-size"].textContent = sourceInfo.size_human;
-      }
-    } catch (error) {
-      if (lookup === sourceLookup) {
-        elements["selected-file-size"].textContent = "Size unavailable";
-        showMessage(`Couldn't calculate the content size: ${error}`, "error");
-      }
-    }
+    await selectSource(selection);
   } catch (error) {
     showMessage(`Couldn't open the picker: ${error}`, "error");
   }
+}
+
+async function selectSource(selection) {
+  if (activeShare) {
+    showMessage("Stop and clear the current share before choosing new content.", "error");
+    return;
+  }
+  sourcePath = selection;
+  const lookup = ++sourceLookup;
+  elements["selected-file-name"].textContent = basename(selection);
+  elements["selected-file-path"].textContent = selection;
+  elements["selected-file-size"].textContent = "Checking size…";
+  elements["selected-file"].hidden = false;
+  showMessage("");
+  updateCreateButton();
+  try {
+    const sourceInfo = await invoke("get_source_info", { sourcePath: selection });
+    if (lookup === sourceLookup && sourcePath === selection) {
+      elements["selected-file-name"].textContent = sourceInfo.name;
+      elements["selected-file-size"].textContent = sourceInfo.size_human;
+    }
+  } catch (error) {
+    if (lookup === sourceLookup) {
+      sourcePath = "";
+      elements["selected-file"].hidden = true;
+      updateCreateButton();
+      showMessage(`Couldn't use the selected file or folder: ${error}`, "error");
+    }
+  }
+}
+
+function handleDropEvent(event) {
+  const { type, paths = [] } = event.payload;
+  const shareTabActive = !elements["panel-share"].hidden;
+  if (type === "enter" || type === "over") {
+    elements["content-card"].classList.toggle("is-drag-over", shareTabActive);
+    return;
+  }
+  elements["content-card"].classList.remove("is-drag-over");
+  if (type !== "drop" || !shareTabActive) return;
+  if (paths.length !== 1) {
+    showMessage("Drop one file or folder at a time.", "error");
+    return;
+  }
+  void selectSource(paths[0]);
 }
 
 function appendTrackers(parsed) {
@@ -528,6 +555,9 @@ for (const control of ["peer-limit", "upload-limit", "piece-length", "enable-dht
   });
 }
 elements["network-acknowledgment"].addEventListener("change", updateCreateButton);
+void getCurrentWebview().onDragDropEvent(handleDropEvent).catch((error) => {
+  showMessage(`File drag and drop is unavailable: ${error}`, "error");
+});
 
 restoreSettings();
 renderTrackers();

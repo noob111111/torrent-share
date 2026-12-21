@@ -10,8 +10,8 @@ use std::{
 };
 
 use librqbit::{
-    CreateTorrentOptions, ListenerOptions, ManagedTorrent, Session, SessionOptions,
-    limits::LimitsConfig,
+    AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerOptions, ManagedTorrent, Session,
+    SessionOptions, limits::LimitsConfig,
 };
 use serde::Serialize;
 use tauri::{Manager, State};
@@ -274,6 +274,61 @@ fn magnet_link(mut magnet: librqbit::Magnet, compact: bool) -> String {
         magnet.trackers.clear();
     }
     magnet.to_string()
+}
+
+fn serialize_compatible_torrent(
+    created: &mut librqbit::CreateTorrentResult,
+    total_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let piece_length = u64::from(created.meta.info.data.piece_length);
+    if piece_length == 0 {
+        return Err("The torrent engine returned an invalid piece size.".to_string());
+    }
+
+    let expected_piece_count =
+        total_bytes / piece_length + u64::from(total_bytes % piece_length != 0);
+    let expected_hash_bytes = expected_piece_count
+        .checked_mul(20)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| "The torrent has too many pieces to serialize.".to_string())?;
+    let pieces = created.meta.info.data.pieces.as_ref();
+    if pieces.len() % 20 != 0 {
+        return Err("The torrent engine returned incomplete piece hashes.".to_string());
+    }
+    if pieces.len() < expected_hash_bytes {
+        return Err(format!(
+            "The torrent engine produced {} piece hashes, but this content needs {}. No torrent was started.",
+            pieces.len() / 20,
+            expected_piece_count
+        ));
+    }
+    if pieces.len() > expected_hash_bytes {
+        created.meta.info.data.pieces = pieces[..expected_hash_bytes].to_vec().into();
+    }
+
+    let mut raw_info = Vec::new();
+    librqbit_bencode::bencode_serialize_to_writer(&created.meta.info.data, &mut raw_info)
+        .map_err(|error| format!("Could not serialize torrent info: {error}"))?;
+    created.meta.info.raw_bytes = raw_info.into();
+
+    let torrent_bytes = created
+        .as_bytes()
+        .map_err(|error| format!("Could not serialize the .torrent file: {error:#}"))?
+        .to_vec();
+    let parsed = librqbit::torrent_from_bytes(&torrent_bytes)
+        .map_err(|error| format!("Could not validate the created torrent: {error}"))?;
+    created.meta.info_hash = parsed.info_hash;
+    Ok(torrent_bytes)
+}
+
+fn cleanup_staged_source_error(message: String, staged_source: Option<&Path>) -> String {
+    let Some(staged_source) = staged_source else {
+        return message;
+    };
+    match remove_staged_source(staged_source) {
+        Ok(()) => message,
+        Err(cleanup_error) => format!("{message}; {cleanup_error}"),
+    }
 }
 
 fn snapshot(share: &ActiveShare) -> ShareSnapshot {
@@ -807,42 +862,72 @@ async fn create_share(
             return Err(message);
         }
     };
-    let created_torrent = session
-        .create_and_serve_torrent(
-            source_to_seed,
-            CreateTorrentOptions {
-                name: None,
-                trackers,
-                piece_length: Some(piece_length),
-            },
-        )
-        .await;
-    let (created, torrent) = match created_torrent {
-        Ok(created_torrent) => created_torrent,
+    let mut created = match librqbit::create_torrent(
+        source_to_seed,
+        CreateTorrentOptions {
+            name: None,
+            trackers,
+            piece_length: Some(piece_length),
+        },
+        &librqbit::spawn_utils::BlockingSpawner::new(1),
+    )
+    .await
+    {
+        Ok(created) => created,
         Err(error) => {
             session.stop().await;
             let error = format!("Could not create or start the torrent: {error:#}");
-            if let Some(staged_source) = &staged_source {
-                return match remove_staged_source(staged_source) {
-                    Ok(()) => Err(error),
-                    Err(cleanup_error) => Err(format!("{error}; {cleanup_error}")),
-                };
-            }
-            return Err(error);
+            return Err(cleanup_staged_source_error(error, staged_source.as_deref()));
         }
     };
-    let torrent_bytes = match created.as_bytes() {
-        Ok(bytes) => bytes.to_vec(),
+    let total_bytes = match source_size(source_to_seed) {
+        Ok(total_bytes) => total_bytes,
         Err(error) => {
             session.stop().await;
-            let message = format!("Could not serialize the .torrent file: {error:#}");
-            if let Some(staged_source) = &staged_source {
-                return match remove_staged_source(staged_source) {
-                    Ok(()) => Err(message),
-                    Err(cleanup_error) => Err(format!("{message}; {cleanup_error}")),
-                };
+            let message = format!("Could not measure the content for its torrent: {error}");
+            return Err(cleanup_staged_source_error(
+                message,
+                staged_source.as_deref(),
+            ));
+        }
+    };
+    let torrent_bytes = match serialize_compatible_torrent(&mut created, total_bytes) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            session.stop().await;
+            return Err(cleanup_staged_source_error(error, staged_source.as_deref()));
+        }
+    };
+    let added = session
+        .add_torrent(
+            AddTorrent::TorrentFileBytes(torrent_bytes.clone().into()),
+            Some(AddTorrentOptions {
+                paused: false,
+                overwrite: true,
+                output_folder: Some(created.output_folder.to_string_lossy().into_owned()),
+                ..AddTorrentOptions::default()
+            }),
+        )
+        .await;
+    let torrent = match added {
+        Ok(response) => match response.into_handle() {
+            Some(torrent) => torrent,
+            None => {
+                session.stop().await;
+                let message = "The torrent was added without a seeding handle.".to_string();
+                return Err(cleanup_staged_source_error(
+                    message,
+                    staged_source.as_deref(),
+                ));
             }
-            return Err(message);
+        },
+        Err(error) => {
+            session.stop().await;
+            let message = format!("Could not create or start the torrent: {error:#}");
+            return Err(cleanup_staged_source_error(
+                message,
+                staged_source.as_deref(),
+            ));
         }
     };
     let magnet = magnet_link(created.as_magnet(), compact_magnet);
@@ -972,7 +1057,8 @@ mod tests {
     use super::{
         PeerDownloadLogEntry, append_peer_download_log_entry, format_bytes, is_public_ip,
         magnet_link, parse_tracker_list, paths_refer_to_same_file, peer_ip, ratio_percent,
-        read_peer_download_log, remove_staged_source, source_size, stage_source_for_seeding,
+        read_peer_download_log, remove_staged_source, serialize_compatible_torrent, source_size,
+        stage_source_for_seeding,
     };
     use std::{
         fs,
@@ -1030,6 +1116,46 @@ mod tests {
         let bytes = created.as_bytes().expect("serialize torrent file");
         let decoded = librqbit::torrent_from_bytes(&bytes).expect("parse torrent file");
 
+        assert_eq!(decoded.info_hash, created.info_hash());
+        fs::remove_file(path).expect("remove source file");
+    }
+
+    #[tokio::test]
+    async fn exact_piece_multiple_has_valid_hash_count_and_info_hash() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "torrent-share-exact-piece-test-{}-{unique}.bin",
+            std::process::id()
+        ));
+        let piece_length = 16 * 1024;
+        let total_bytes = u64::from(piece_length) * 2;
+        fs::write(&path, vec![0x5a; total_bytes as usize]).expect("write source file");
+
+        let mut created = librqbit::create_torrent(
+            &path,
+            librqbit::CreateTorrentOptions {
+                name: None,
+                trackers: Vec::new(),
+                piece_length: Some(piece_length),
+            },
+            &librqbit::spawn_utils::BlockingSpawner::new(1),
+        )
+        .await
+        .expect("create torrent");
+        let expected_hash_bytes = 2 * 20;
+        assert_eq!(
+            created.meta.info.data.pieces.as_ref().len(),
+            expected_hash_bytes + 20,
+            "the locked librqbit version reproduces its exact-multiple bug"
+        );
+
+        let bytes = serialize_compatible_torrent(&mut created, total_bytes)
+            .expect("serialize standards-compliant torrent");
+        let decoded = librqbit::torrent_from_bytes(&bytes).expect("parse torrent file");
+        assert_eq!(decoded.info.data.pieces.as_ref().len(), expected_hash_bytes);
         assert_eq!(decoded.info_hash, created.info_hash());
         fs::remove_file(path).expect("remove source file");
     }
