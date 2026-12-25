@@ -10,7 +10,7 @@ A local-first desktop app for creating a torrent from a file or folder, sharing 
 - Configure individual trackers or import a plain-text tracker list. The default setup includes four public trackers, DHT, local peer discovery, UPnP, and TCP port 6881 to help peers find and connect to each other.
 - See current peer addresses, upload speed, total uploaded data, and upload ratio.
 - Keep a local JSON Lines log of peer addresses that receive data. The log survives app restarts and share clearing.
-- Use a dark Windows-inspired palette with purple accents and separate Share, Settings, and Help tabs.
+- Use separate Share, Settings, and Help tabs with explanations for the available settings.
 
 ## Run it
 
