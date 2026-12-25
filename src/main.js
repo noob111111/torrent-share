@@ -21,7 +21,7 @@ const elementIds = [
   "status-pill", "empty-state", "share-status", "share-name", "content-size", "peer-port", "magnet-link",
   "peer-count", "peer-empty", "peer-list", "compact-magnet", "compact-requirement",
   "download-log-details", "download-log-count", "download-log-path", "copy-log-path", "download-log-empty",
-  "download-log-list", "download-log-message",
+  "download-log-list", "download-log-message", "tracker-message",
   "copy-magnet", "copy-feedback", "save-torrent", "torrent-feedback", "check-progress",
   "check-progress-value", "check-progress-bar", "uploaded-value", "speed-value", "ratio-value",
   "ratio-bar", "stop-share", "clear-share", "share-message",
@@ -34,6 +34,10 @@ let trackerUrls = loadTrackers();
 let activeShare = false;
 let statusTimer;
 let sourceLookup = 0;
+let sourceReady = false;
+let shareActionPending = false;
+let statusRequest;
+let logRequestPending = false;
 let peerLabels = loadPeerLabels();
 let peerDownloadLog;
 
@@ -90,6 +94,11 @@ function showMessage(message, kind = "info") {
   elements["form-message"].dataset.kind = kind;
 }
 
+function showTrackerMessage(message, kind = "info") {
+  elements["tracker-message"].textContent = message;
+  elements["tracker-message"].dataset.kind = kind;
+}
+
 function basename(path) {
   return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
 }
@@ -125,8 +134,12 @@ function updateCreateButton() {
     ? dhtEnabled
     : trackerUrls.length > 0 || dhtEnabled;
   elements["compact-requirement"].hidden = !compactMagnet || dhtEnabled;
+  elements["pick-file"].disabled = activeShare;
+  elements["pick-folder"].disabled = activeShare;
+  elements["clear-selection"].disabled = activeShare;
   elements["create-share"].disabled = !(
-    sourcePath &&
+    sourceReady &&
+    elements["upload-limit"].validity.valid &&
     elements["network-acknowledgment"].checked &&
     discoveryAvailable &&
     !activeShare
@@ -200,16 +213,18 @@ function renderStatus(snapshot) {
   const paused = snapshot.paused;
   elements["stop-share"].textContent = paused ? "Resume seeding" : "Stop seeding";
   elements["stop-share"].classList.toggle("button-resume", paused);
-  elements["clear-share"].disabled = !paused;
+  elements["clear-share"].disabled = shareActionPending;
   elements["share-message"].textContent = snapshot.error || "";
-  elements["download-log-message"].textContent = snapshot.peer_log_error || "";
-  setStatus(snapshot.status_label, snapshot.error ? "error" : paused ? "paused" : "live");
+  if (snapshot.peer_log_error) {
+    elements["download-log-message"].textContent = snapshot.peer_log_error;
+  }
+  setStatus(snapshot.status_label, snapshot.error ? "error" : paused ? "paused" : checking ? "working" : "live");
 }
 
 function renderPeerDownloadLog(log) {
   peerDownloadLog = log;
   elements["download-log-count"].textContent =
-    `${log.peers.length} IP${log.peers.length === 1 ? "" : "s"} · ${log.total_entries} uploads`;
+    `${log.peers.length} IP${log.peers.length === 1 ? "" : "s"} · ${log.total_entries} upload${log.total_entries === 1 ? "" : "s"}`;
   elements["download-log-path"].textContent = log.path;
   elements["download-log-list"].replaceChildren();
   elements["download-log-empty"].hidden = log.peers.length > 0;
@@ -271,20 +286,32 @@ function updatePeerLabel(ip, field, value) {
 }
 
 async function refreshStatus() {
-  if (!activeShare) return;
+  if (!activeShare || shareActionPending || statusRequest) return;
+  const request = invoke("get_share_status");
+  statusRequest = request;
   try {
-    renderStatus(await invoke("get_share_status"));
+    const snapshot = await request;
+    if (statusRequest === request) renderStatus(snapshot);
   } catch (error) {
+    if (statusRequest !== request) return;
     elements["share-message"].textContent = String(error);
     setStatus("Status unavailable", "error");
+  } finally {
+    if (statusRequest === request) statusRequest = undefined;
   }
 }
 
 async function refreshPeerDownloadLog() {
+  const list = elements["download-log-list"];
+  if (logRequestPending || list.contains(document.activeElement)) return;
+  logRequestPending = true;
   try {
-    renderPeerDownloadLog(await invoke("get_peer_download_log"));
+    const log = await invoke("get_peer_download_log");
+    if (!list.contains(document.activeElement)) renderPeerDownloadLog(log);
   } catch (error) {
     elements["download-log-message"].textContent = `Couldn't read the peer log: ${error}`;
+  } finally {
+    logRequestPending = false;
   }
 }
 
@@ -304,6 +331,7 @@ async function selectSource(selection) {
     return;
   }
   sourcePath = selection;
+  sourceReady = false;
   const lookup = ++sourceLookup;
   elements["selected-file-name"].textContent = basename(selection);
   elements["selected-file-path"].textContent = selection;
@@ -316,6 +344,9 @@ async function selectSource(selection) {
     if (lookup === sourceLookup && sourcePath === selection) {
       elements["selected-file-name"].textContent = sourceInfo.name;
       elements["selected-file-size"].textContent = sourceInfo.size_human;
+      sourceReady = sourceInfo.size_bytes > 0;
+      if (!sourceReady) showMessage("Choose a non-empty file or folder.", "error");
+      updateCreateButton();
     }
   } catch (error) {
     if (lookup === sourceLookup) {
@@ -331,7 +362,7 @@ function handleDropEvent(event) {
   const { type, paths = [] } = event.payload;
   const shareTabActive = !elements["panel-share"].hidden;
   if (type === "enter" || type === "over") {
-    elements["content-card"].classList.toggle("is-drag-over", shareTabActive);
+    elements["content-card"].classList.toggle("is-drag-over", shareTabActive && !activeShare);
     return;
   }
   elements["content-card"].classList.remove("is-drag-over");
@@ -354,9 +385,10 @@ function appendTrackers(parsed) {
 }
 
 async function addTrackerInput() {
+  if (elements["add-tracker"].disabled) return;
   const input = elements["tracker-input"].value.trim();
   if (!input) {
-    showMessage("Paste a tracker URL or a .txt tracker-list link first.", "error");
+    showTrackerMessage("Paste a tracker URL or a .txt tracker-list link first.", "error");
     return;
   }
   elements["add-tracker"].disabled = true;
@@ -366,14 +398,14 @@ async function addTrackerInput() {
       : await invoke("parse_tracker_list_command", { input });
     const added = appendTrackers(parsed);
     elements["tracker-input"].value = "";
-    showMessage(
+    showTrackerMessage(
       added === 0
         ? "Those trackers are already in your list."
         : `Added ${added} tracker${added === 1 ? "" : "s"}${isTrackerListAddress(input) ? " from the list" : ""}.`,
       "success",
     );
   } catch (error) {
-    showMessage(String(error), "error");
+    showTrackerMessage(String(error), "error");
   } finally {
     elements["add-tracker"].disabled = false;
   }
@@ -387,12 +419,12 @@ async function importTrackers() {
       url: elements["tracker-list-url"].value,
     });
     const added = appendTrackers(imported);
-    showMessage(
+    showTrackerMessage(
       added ? `Added ${added} tracker${added === 1 ? "" : "s"}.` : "Those trackers are already in your list.",
       "success",
     );
   } catch (error) {
-    showMessage(String(error), "error");
+    showTrackerMessage(String(error), "error");
   } finally {
     elements["import-trackers"].disabled = false;
     elements["import-trackers"].textContent = "Fetch list";
@@ -400,7 +432,7 @@ async function importTrackers() {
 }
 
 async function createShare() {
-  if (!sourcePath) return;
+  if (elements["create-share"].disabled) return;
   activeShare = true;
   updateCreateButton();
   elements["copy-feedback"].textContent = "";
@@ -439,17 +471,18 @@ async function createShare() {
   }
 }
 
-async function toggleSeeding() {
+async function changeShare(command) {
+  if (shareActionPending) return;
+  shareActionPending = true;
+  statusRequest = undefined;
+  elements["stop-share"].disabled = true;
+  elements["clear-share"].disabled = true;
   try {
-    renderStatus(await invoke("toggle_seeding"));
-  } catch (error) {
-    elements["share-message"].textContent = String(error);
-  }
-}
-
-async function clearShare() {
-  try {
-    await invoke("clear_share");
+    const result = await invoke(command);
+    if (command === "toggle_seeding") {
+      renderStatus(result);
+      return;
+    }
     clearInterval(statusTimer);
     statusTimer = undefined;
     activeShare = false;
@@ -457,10 +490,17 @@ async function clearShare() {
     elements["empty-state"].hidden = false;
     elements["magnet-link"].value = "";
     setStatus("Not sharing", "idle");
-    showMessage("The share was cleared. Your original files were not changed.", "success");
+    showMessage(
+      result ? `The share was cleared. ${result}` : "The share was cleared.",
+      result ? "error" : "success",
+    );
     updateCreateButton();
   } catch (error) {
-    showMessage(String(error), "error");
+    elements["share-message"].textContent = String(error);
+  } finally {
+    shareActionPending = false;
+    elements["stop-share"].disabled = false;
+    elements["clear-share"].disabled = false;
   }
 }
 
@@ -468,6 +508,7 @@ elements["pick-file"].addEventListener("click", () => chooseSource(false));
 elements["pick-folder"].addEventListener("click", () => chooseSource(true));
 elements["clear-selection"].addEventListener("click", () => {
   sourcePath = "";
+  sourceReady = false;
   sourceLookup += 1;
   elements["selected-file"].hidden = true;
   elements["network-acknowledgment"].checked = false;
@@ -482,8 +523,8 @@ elements["tracker-input"].addEventListener("keydown", (event) => {
 });
 elements["import-trackers"].addEventListener("click", importTrackers);
 elements["create-share"].addEventListener("click", createShare);
-elements["stop-share"].addEventListener("click", toggleSeeding);
-elements["clear-share"].addEventListener("click", clearShare);
+elements["stop-share"].addEventListener("click", () => changeShare("toggle_seeding"));
+elements["clear-share"].addEventListener("click", () => changeShare("clear_share"));
 elements["copy-magnet"].addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(elements["magnet-link"].value);
@@ -555,6 +596,7 @@ for (const control of ["peer-limit", "upload-limit", "piece-length", "enable-dht
   });
 }
 elements["network-acknowledgment"].addEventListener("change", updateCreateButton);
+elements["upload-limit"].addEventListener("input", updateCreateButton);
 void getCurrentWebview().onDragDropEvent(handleDropEvent).catch((error) => {
   showMessage(`File drag and drop is unavailable: ${error}`, "error");
 });

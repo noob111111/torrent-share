@@ -10,7 +10,7 @@ A local-first desktop app for creating a torrent from a file or folder, sharing 
 - Configure individual trackers or import a plain-text tracker list. The default setup includes four public trackers, DHT, local peer discovery, UPnP, and TCP port 6881 to help peers find and connect to each other.
 - See current peer addresses, upload speed, total uploaded data, and upload ratio.
 - Keep a local JSON Lines log of peer addresses that receive data. The log survives app restarts and share clearing.
-- Use a dark desktop UI with separate Share, Settings, and Help tabs, including detailed setting explanations.
+- Use a dark Windows-inspired palette with purple accents and separate Share, Settings, and Help tabs.
 
 ## Run it
 
@@ -52,7 +52,7 @@ npm.cmd test
 1. Pick a file or folder, or drag one onto the Share tab. Its total size is shown before you create the torrent. Files are hashed and served in place; Torrent Share does not copy their contents to a server.
 2. In **Settings**, add tracker URLs individually or paste a plain-text HTTPS `.txt` list URL into the tracker field to fetch and add its tracker URLs separately. The default list address is the `trackers_best.txt` list published by ngosang.
 3. Configure peer connections, upload speed cap, piece size, DHT discovery, optional UPnP port forwarding, and optionally a short magnet link. Open a setting’s **i** button for a detailed explanation of speed, network exposure, and tradeoffs. A short link omits trackers and therefore requires DHT support on both sides.
-4. Read and accept the network visibility notice, then create the torrent. Copy the magnet link or save a `.torrent` file to share it.
+4. Read and accept the network visibility notice, then create the torrent. Copy the magnet link or save a `.torrent` file to a new path to share it.
 5. Use **Stop seeding** at any time. **Clear** stops the torrent session and clears its in-app state; your original files are left untouched.
 
 The app handles one share at a time. Tracker URLs and settings are stored in the app's local webview storage. The Help tab contains the quick start and troubleshooting notes; it is not shown on the Share tab.
