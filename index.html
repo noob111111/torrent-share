@@ -185,6 +185,7 @@
                 </div>
                 <p class="fine-print">Only HTTPS, public hosts are fetched. The text is limited to 2 MB; redirects are blocked.</p>
               </details>
+              <p class="form-message" id="tracker-message" role="status" aria-live="polite"></p>
             </section>
 
             <section class="settings-card" aria-labelledby="network-heading">
@@ -214,7 +215,7 @@
                   <button class="tip-trigger" type="button" aria-expanded="false" aria-controls="upload-tip" aria-label="About upload speed cap">i</button>
                   <p class="setting-tip" id="upload-tip" hidden>Limits the combined upload speed to all peers, in KiB/s. A lower cap leaves more room for video calls and browsing, but can make your friend’s download slower. Set 0 for no app-imposed cap; your ISP or Wi-Fi can still limit speed. This does not hide your IP address.</p>
                 </div>
-                <div class="number-with-unit"><input id="upload-limit" type="number" min="0" max="100000" step="64" value="0" /><span>KiB/s · 0 = no cap</span></div>
+                <div class="number-with-unit"><input id="upload-limit" type="number" min="0" max="100000" step="1" value="0" /><span>KiB/s · 0 = no cap</span></div>
               </div>
 
               <div class="setting-field">

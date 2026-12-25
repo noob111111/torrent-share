@@ -982,11 +982,21 @@ async fn save_torrent_file(state: State<'_, AppState>, output_path: String) -> R
         return Err("Choose a file name ending in .torrent.".to_string());
     }
     tokio::task::spawn_blocking(move || {
-        std::fs::write(&path, torrent_bytes.as_slice())
+        write_torrent_file(&path, torrent_bytes.as_slice())
             .map_err(|error| format!("Could not save {}: {error}", path.display()))
     })
     .await
     .map_err(|error| format!("Could not save the .torrent file: {error}"))?
+}
+
+fn write_torrent_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1021,15 +1031,19 @@ async fn toggle_seeding(state: State<'_, AppState>) -> Result<ShareSnapshot, Str
 }
 
 #[tauri::command]
-async fn clear_share(state: State<'_, AppState>) -> Result<(), String> {
+async fn clear_share(state: State<'_, AppState>) -> Result<Option<String>, String> {
     let mut active = state.share.lock().await;
-    if let Some(share) = active.take() {
-        share.session.stop().await;
-        if let Some(staged_source) = &share.staged_source {
-            remove_staged_source(staged_source)?;
+    let Some(mut share) = active.take() else {
+        return Ok(None);
+    };
+    share.session.stop().await;
+    if let Some(staged_source) = &share.staged_source {
+        if let Err(error) = remove_staged_source(staged_source) {
+            return Ok(Some(error));
         }
+        share.staged_source = None;
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1058,13 +1072,28 @@ mod tests {
         PeerDownloadLogEntry, append_peer_download_log_entry, format_bytes, is_public_ip,
         magnet_link, parse_tracker_list, paths_refer_to_same_file, peer_ip, ratio_percent,
         read_peer_download_log, remove_staged_source, serialize_compatible_torrent, source_size,
-        stage_source_for_seeding,
+        stage_source_for_seeding, write_torrent_file,
     };
     use std::{
         fs,
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn torrent_export_preserves_an_existing_file() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("torrent-share-export-{unique}.torrent"));
+        write_torrent_file(&path, b"original").unwrap();
+        let error = write_torrent_file(&path, b"replacement").unwrap_err();
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(bytes, b"original");
+    }
 
     #[test]
     fn tracker_lists_trim_comments_and_deduplicate() {
