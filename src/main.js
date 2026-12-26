@@ -19,7 +19,7 @@ const elementIds = [
   "tracker-list-url", "import-trackers", "peer-limit", "upload-limit", "piece-length",
   "enable-dht", "enable-upnp", "network-acknowledgment", "create-share", "form-message",
   "status-pill", "empty-state", "share-status", "share-name", "content-size", "peer-port", "magnet-link",
-  "peer-count", "peer-empty", "peer-list", "compact-magnet", "compact-requirement",
+  "network-adapter", "adapter-note", "refresh-adapters", "debug-mode", "debug-path", "peer-count", "compact-magnet", "peer-empty", "peer-list", "discovery-note", "magnet-discovery",
   "download-log-details", "download-log-count", "download-log-path", "copy-log-path", "download-log-empty",
   "download-log-list", "download-log-message", "tracker-message",
   "copy-magnet", "copy-feedback", "save-torrent", "torrent-feedback", "check-progress",
@@ -68,7 +68,6 @@ function saveSettings() {
   localStorage.setItem("torrent-share.pieceLength", elements["piece-length"].value);
   localStorage.setItem("torrent-share.dht", String(elements["enable-dht"].checked));
   localStorage.setItem("torrent-share.upnp", String(elements["enable-upnp"].checked));
-  localStorage.setItem("torrent-share.compactMagnet", String(elements["compact-magnet"].checked));
   localStorage.setItem("torrent-share.trackerListUrl", elements["tracker-list-url"].value);
 }
 
@@ -78,14 +77,12 @@ function restoreSettings() {
   const pieceLength = localStorage.getItem("torrent-share.pieceLength");
   const dht = localStorage.getItem("torrent-share.dht");
   const upnp = localStorage.getItem("torrent-share.upnp");
-  const compactMagnet = localStorage.getItem("torrent-share.compactMagnet");
   const listUrl = localStorage.getItem("torrent-share.trackerListUrl");
   if (peerLimit) elements["peer-limit"].value = peerLimit;
   if (uploadLimit !== null) elements["upload-limit"].value = uploadLimit;
   if (pieceLength) elements["piece-length"].value = pieceLength;
   if (dht !== null) elements["enable-dht"].checked = dht === "true";
   if (upnp !== null) elements["enable-upnp"].checked = upnp === "true";
-  if (compactMagnet === "true") elements["compact-magnet"].checked = true;
   elements["tracker-list-url"].value = listUrl || DEFAULT_TRACKER_LIST;
 }
 
@@ -127,17 +124,69 @@ function renderTrackers() {
   }
 }
 
+const adapter = elements["network-adapter"];
+let loadingAdapters = false;
+let receiving = false;
+
+function describeAdapter() {
+  elements["adapter-note"].textContent = adapter.value
+    ? "IPv4 only. Peers and trackers may see your public IP outside the VPN. VPN routing rules can still apply."
+    : "Uses all available interfaces. Choose a specific IPv4 address before starting a share.";
+}
+
+async function refreshAdapters() {
+  if (activeShare || receiving || loadingAdapters) return;
+  const previous = adapter.value;
+  loadingAdapters = true;
+  updateCreateButton();
+  try {
+    const list = await invoke("network_adapters");
+    adapter.replaceChildren(new Option("Automatic (all interfaces)", ""));
+    for (const { name, ip } of list) adapter.add(new Option(name + " (" + ip + ")", ip));
+    if (previous && !list.some(item => item.ip === previous)) {
+      const missing = new Option("Unavailable (" + previous + ")", previous);
+      missing.disabled = true;
+      adapter.add(missing);
+    }
+    adapter.value = previous;
+    describeAdapter();
+    if (adapter.selectedOptions[0]?.disabled) {
+      elements["adapter-note"].textContent = "Address unavailable. Choose another adapter before sharing.";
+    } else if (!list.length) {
+      elements["adapter-note"].textContent = "No selectable IPv4 adapters in this session.";
+    }
+  } catch (error) {
+    elements["adapter-note"].textContent = String(error);
+  } finally {
+    loadingAdapters = false;
+    updateCreateButton();
+    refreshReceiver();
+  }
+}
+
+adapter.addEventListener("change", () => {
+  describeAdapter();
+  elements["network-acknowledgment"].checked = false;
+  updateCreateButton();
+});
+elements["refresh-adapters"].addEventListener("click", refreshAdapters);
+
 function updateCreateButton() {
+  adapter.disabled = activeShare || receiving || loadingAdapters;
+  elements["refresh-adapters"].disabled = adapter.disabled;
   const dhtEnabled = elements["enable-dht"].checked;
-  const compactMagnet = elements["compact-magnet"].checked;
-  const discoveryAvailable = compactMagnet
-    ? dhtEnabled
-    : trackerUrls.length > 0 || dhtEnabled;
-  elements["compact-requirement"].hidden = !compactMagnet || dhtEnabled;
+  const hasTrackers = trackerUrls.length > 0;
+  elements["compact-magnet"].disabled = !(fullMagnet ? shareDht : dhtEnabled);
+  const discoveryAvailable = hasTrackers || dhtEnabled;
+  elements["discovery-note"].hidden = hasTrackers;
+  elements["discovery-note"].textContent = dhtEnabled
+    ? "Without a tracker, the recipient will need DHT to find the share."
+    : "Add a tracker or enable DHT before creating a share.";
   elements["pick-file"].disabled = activeShare;
   elements["pick-folder"].disabled = activeShare;
   elements["clear-selection"].disabled = activeShare;
   elements["create-share"].disabled = !(
+    !loadingAdapters && !adapter.selectedOptions[0]?.disabled &&
     sourceReady &&
     elements["upload-limit"].validity.valid &&
     elements["network-acknowledgment"].checked &&
@@ -175,6 +224,24 @@ function setStatus(label, variant) {
   elements["status-pill"].lastChild.textContent = ` ${label}`;
 }
 
+let shareDht = false;
+let fullMagnet = "";
+function displayMagnet() {
+  if (!fullMagnet) return;
+  const short = shareDht && elements["compact-magnet"].checked;
+  const link = short ? fullMagnet.split("&")[0] : fullMagnet;
+  elements["copy-magnet"].textContent = short ? "Copy short link" : "Copy full link";
+  elements["magnet-link"].value = link;
+  const trackerCount = new URL(link).searchParams.getAll("tr").length;
+  elements["magnet-discovery"].textContent = trackerCount
+    ? `Includes ${trackerCount} tracker${trackerCount === 1 ? "" : "s"}. Send the entire link.`
+    : "DHT only. Both clients need DHT to discover peers over the internet.";
+}
+elements["compact-magnet"].addEventListener("change", () => {
+  elements["copy-feedback"].textContent = "";
+  displayMagnet();
+});
+
 function renderStatus(snapshot) {
   elements["empty-state"].hidden = true;
   elements["share-status"].hidden = false;
@@ -185,7 +252,7 @@ function renderStatus(snapshot) {
   elements["check-progress"].hidden = !checking;
   elements["check-progress-value"].textContent = `${checkProgress}%`;
   elements["check-progress-bar"].style.width = `${checkProgress}%`;
-  elements["peer-port"].textContent = snapshot.peer_port ? String(snapshot.peer_port) : "Unavailable";
+  elements["peer-port"].textContent = snapshot.peer_port ? (adapter.value ? adapter.value + ":" : "") + snapshot.peer_port : "Unavailable";
   const peers = snapshot.peers || [];
   elements["peer-count"].textContent = String(peers.length);
   elements["peer-empty"].hidden = peers.length > 0;
@@ -203,7 +270,8 @@ function renderStatus(snapshot) {
     elements["peer-list"].append(item);
   }
   elements["selected-file-size"].textContent = snapshot.total_human;
-  elements["magnet-link"].value = snapshot.magnet;
+  fullMagnet = snapshot.magnet;
+  displayMagnet();
   elements["uploaded-value"].textContent = snapshot.uploaded_human;
   elements["speed-value"].textContent = snapshot.upload_speed;
   const ratio = Number(snapshot.ratio_percent) || 0;
@@ -441,15 +509,16 @@ async function createShare() {
   showMessage("Checking and hashing your files on this device. Large folders can take a while.");
   setStatus("Preparing", "working");
   try {
+    shareDht = elements["enable-dht"].checked;
     const snapshot = await invoke("create_share", {
       sourcePath,
       trackers: trackerUrls,
+      bindIp: adapter.value || null,
       pieceLength: Number(elements["piece-length"].value),
       peerLimit: Number(elements["peer-limit"].value),
       uploadLimitKib: Number(elements["upload-limit"].value),
       dhtEnabled: elements["enable-dht"].checked,
       upnpEnabled: elements["enable-upnp"].checked,
-      compactMagnet: elements["compact-magnet"].checked,
       networkAcknowledged: elements["network-acknowledgment"].checked,
     });
     renderStatus(snapshot);
@@ -488,6 +557,7 @@ async function changeShare(command) {
     activeShare = false;
     elements["share-status"].hidden = true;
     elements["empty-state"].hidden = false;
+    fullMagnet = "";
     elements["magnet-link"].value = "";
     setStatus("Not sharing", "idle");
     showMessage(
@@ -528,7 +598,7 @@ elements["clear-share"].addEventListener("click", () => changeShare("clear_share
 elements["copy-magnet"].addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(elements["magnet-link"].value);
-    elements["copy-feedback"].textContent = "Copied";
+    elements["copy-feedback"].textContent = "Full link copied";
   } catch {
     elements["magnet-link"].select();
     elements["copy-feedback"].textContent = "Link selected — copy it with Ctrl+C";
@@ -589,7 +659,7 @@ document.addEventListener("click", (event) => {
   for (const button of document.querySelectorAll(".tip-trigger")) button.setAttribute("aria-expanded", "false");
 });
 
-for (const control of ["peer-limit", "upload-limit", "piece-length", "enable-dht", "enable-upnp", "compact-magnet", "tracker-list-url"]) {
+for (const control of ["peer-limit", "upload-limit", "piece-length", "enable-dht", "enable-upnp", "tracker-list-url"]) {
   elements[control].addEventListener("change", () => {
     saveSettings();
     updateCreateButton();
@@ -601,8 +671,113 @@ void getCurrentWebview().onDragDropEvent(handleDropEvent).catch((error) => {
   showMessage(`File drag and drop is unavailable: ${error}`, "error");
 });
 
+elements["debug-mode"].addEventListener("change", async ({ target }) => {
+  const note = elements["debug-path"];
+  target.disabled = true;
+  try {
+    const path = await invoke("set_debug_mode", { enabled: target.checked });
+    note.hidden = !path;
+    note.textContent = path ? "Logging to " + path : "";
+  } catch (error) {
+    target.checked = !target.checked;
+    note.hidden = false;
+    note.textContent = String(error);
+  } finally {
+    target.disabled = false;
+  }
+});
+
 restoreSettings();
+void refreshAdapters();
 renderTrackers();
 updateCreateButton();
 void refreshPeerDownloadLog();
 setInterval(refreshPeerDownloadLog, 2000);
+
+const rx = id => document.getElementById("rx-" + id);
+let rxPending = false;
+let rxTimer;
+let rxParent = "";
+function refreshReceiver() {
+  const locked = receiving || rxPending;
+  for (const control of ["source", "file", "folder", "ack"]) rx(control).disabled = locked;
+  rx("start").disabled = locked || loadingAdapters || adapter.selectedOptions[0]?.disabled ||
+    !rx("source").value.trim() || !rxParent || !rx("ack").checked;
+  rx("network").textContent = "Network adapter: " + adapter.selectedOptions[0].textContent + " (Settings)";
+  rx("pause").disabled = rx("stop").disabled = rxPending;
+}
+async function receive(action) {
+  if (rxPending) return;
+  clearTimeout(rxTimer);
+  rxPending = true;
+  if (action === "start") {
+    receiving = true;
+    rx("error").textContent = "";
+    rx("state").textContent = "Starting";
+    rx("stats").hidden = true;
+    rx("empty").hidden = false;
+  }
+  updateCreateButton();
+  refreshReceiver();
+  try {
+    const args = { action };
+    if (action === "start") Object.assign(args, {
+      source: rx("source").value.trim(), parent: rxParent,
+      bindIp: adapter.value || null, acknowledged: rx("ack").checked,
+    });
+    const result = await invoke("receive_command", args);
+    if (!result) {
+      rx("state").textContent = "Stopped";
+      receiving = false;
+      return;
+    }
+    receiving = !result.complete;
+    rx("empty").hidden = true;
+    rx("stats").hidden = false;
+    rx("state").textContent = result.complete ? "Complete" : result.paused ? "Paused" :
+      result.metadata ? "Downloading" : "Requesting info";
+    rx("name").textContent = result.name || "Waiting for metadata";
+    rx("hash").textContent = result.prefix;
+    rx("peers").textContent = result.peers;
+    rx("done").textContent = formatBytes(result.done);
+    rx("speed").textContent = formatBytes(result.speed) + "/s";
+    rx("total").textContent = result.metadata ? formatBytes(result.total) : "Size unknown";
+    rx("percent").textContent = (100 * result.progress).toFixed(1) + "%";
+    rx("bar").style.width = rx("percent").textContent;
+    rx("path").textContent = result.folder;
+    rx("pause").textContent = result.paused ? "Resume" : "Pause";
+  } catch (error) {
+    receiving = false;
+    rx("state").textContent = "Error";
+    rx("error").textContent = String(error);
+  } finally {
+    rxPending = false;
+    rx("actions").hidden = !receiving;
+    if (!receiving) rx("ack").checked = false;
+    updateCreateButton();
+    refreshReceiver();
+    if (receiving) rxTimer = setTimeout(() => receive("status"), 750);
+  }
+}
+rx("source").oninput = refreshReceiver;
+rx("ack").onchange = refreshReceiver;
+rx("file").onclick = async () => {
+  const file = await open({ multiple: false, filters: [{name:"Torrent",extensions:["torrent"]}] });
+  if (file) rx("source").value = file;
+  refreshReceiver();
+};
+rx("folder").onclick = async () => {
+  const dir = await open({ directory: true, multiple: false });
+  if (dir) rx("destination").textContent = rxParent = dir;
+  refreshReceiver();
+};
+rx("copy").onclick = async () => navigator.clipboard.writeText(rx("path").textContent);
+rx("start").onclick = () => receive("start");
+rx("pause").onclick = () => receive("toggle");
+rx("stop").onclick = () => receive("stop");
+adapter.addEventListener("change", () => {
+  rx("ack").checked = false;
+  refreshReceiver();
+});
+document.getElementById("tab-receive").addEventListener("click", refreshReceiver);
+refreshReceiver();

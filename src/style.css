@@ -282,3 +282,11 @@ input:focus, select:focus { border-color: var(--accent-line) !important; box-sha
   .help-layout { grid-template-columns: 1fr; }
   .help-wide { grid-column: auto; }
 }
+
+#rx-folder { margin: 16px 0 10px; width: 100%; }
+#rx-source { font-size: 11px; }
+#rx-destination, #rx-path { overflow-wrap: anywhere; user-select: text; }
+#rx-error { color: var(--accent-text); overflow-wrap: anywhere; }
+#rx-bar { display: block; }
+
+#rx-file { white-space: nowrap; flex-shrink: 0; }

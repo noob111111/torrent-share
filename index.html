@@ -15,6 +15,7 @@
         </a>
         <nav class="tabs" role="tablist" aria-label="Main navigation">
           <button class="tab-button is-active" id="tab-share" type="button" role="tab" aria-selected="true" aria-controls="panel-share" data-tab="share">Share</button>
+          <button class="tab-button" id="tab-receive" type="button" role="tab" aria-selected="false" aria-controls="panel-receive" data-tab="receive" tabindex="-1">Receive</button>
           <button class="tab-button" id="tab-settings" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" data-tab="settings" tabindex="-1">Settings</button>
           <button class="tab-button" id="tab-help" type="button" role="tab" aria-selected="false" aria-controls="panel-help" data-tab="help" tabindex="-1">Help</button>
         </nav>
@@ -90,7 +91,7 @@
               <div class="share-status" id="share-status" hidden>
                 <div class="share-name" id="share-name"></div>
                 <div class="share-size-row"><span>Content size</span><strong id="content-size">—</strong></div>
-                <div class="share-size-row"><span>Peer port (TCP)</span><strong id="peer-port">—</strong></div>
+                <div class="share-size-row"><span>Peer port</span><strong id="peer-port">—</strong></div>
                 <div class="check-progress" id="check-progress" hidden>
                   <div><span>Checking existing files</span><strong id="check-progress-value">0%</strong></div>
                   <div class="check-track"><span id="check-progress-bar"></span></div>
@@ -107,8 +108,9 @@
                 <label class="magnet-label" for="magnet-link">Magnet link</label>
                 <div class="magnet-row">
                   <input id="magnet-link" readonly aria-label="Magnet link" />
-                  <button class="button button-copy" id="copy-magnet" type="button">Copy</button>
+                  <button class="button button-copy" id="copy-magnet" type="button">Copy full link</button>
                 </div>
+                <p class="fine-print" id="magnet-discovery"></p>
                 <span class="copy-feedback" id="copy-feedback" role="status"></span>
                 <button class="button button-secondary torrent-save" id="save-torrent" type="button">Save .torrent file</button>
                 <span class="copy-feedback" id="torrent-feedback" role="status"></span>
@@ -147,6 +149,62 @@
             </div>
           </details>
           <p class="bottom-note">Keep Torrent Share open while your friend downloads.</p>
+        </section>
+
+        <section class="tab-panel" id="panel-receive" role="tabpanel" aria-labelledby="tab-receive" data-panel="receive" hidden>
+          <div class="share-intro">
+            <span class="intro-mark" aria-hidden="true">&#8601;</span>
+            <div>
+              <p class="eyebrow">TORRENT SHARE <span>/</span> INCOMING</p>
+              <h1>Receive a share</h1>
+              <p class="page-subtitle">Keep the sender online until the download finishes.</p>
+            </div>
+          </div>
+          <div class="share-layout">
+            <section class="content-card">
+              <div class="section-title">
+                <span class="section-doodle" aria-hidden="true">01</span>
+                <div><h2>What are you receiving?</h2><p>Paste the full magnet link or choose a torrent file.</p></div>
+              </div>
+              <div class="magnet-row">
+                <input id="rx-source" aria-label="Magnet link or torrent file" placeholder="magnet:?xt=urn:btih:..." spellcheck="false" />
+                <button class="button button-copy" id="rx-file" type="button">Choose .torrent</button>
+              </div>
+              <button class="picker-button" id="rx-folder" type="button">
+                <span class="picker-symbol folder-symbol" aria-hidden="true">&#9649;</span>
+                <span><strong>Save to folder</strong><small id="rx-destination">Choose a location</small></span>
+              </button>
+              <p class="fine-print" id="rx-network"></p>
+              <label class="privacy-check">
+                <input id="rx-ack" type="checkbox" /><span class="custom-check" aria-hidden="true"></span>
+                <span>I trust this share. Peers and trackers can see my IP. Pieces may upload while downloading. A local receiver-log.txt saves connection details including IP addresses.</span>
+              </label>
+              <button class="button button-primary create-button" id="rx-start" disabled><span>Start download</span><span aria-hidden="true">&#8595;</span></button>
+              <p class="form-message" role="status" id="rx-error"></p>
+            </section>
+            <section class="status-card">
+              <div class="status-topline"><span class="status-title">Your download</span><span class="status-pill" id="rx-state" role="status">Ready</span></div>
+              <div class="empty-state" id="rx-empty"><span class="empty-doodle" aria-hidden="true">&#8601;</span><strong>Waiting for a share</strong><p>File details and download progress will appear here.</p></div>
+              <div class="share-status" id="rx-stats" hidden>
+                <div class="share-name" id="rx-name"></div>
+                <div class="share-size-row"><span>Hash prefix</span><strong id="rx-hash"></strong></div>
+                <div class="share-size-row"><span>Connected peers</span><strong id="rx-peers"></strong></div>
+                <div class="stats-grid">
+                  <div class="stat-card"><span>DOWNLOADED</span><strong id="rx-done"></strong></div>
+                  <div class="stat-card"><span>RIGHT NOW</span><strong id="rx-speed"></strong></div>
+                </div>
+                <div class="ratio-row"><span id="rx-total"></span><strong id="rx-percent"></strong></div>
+                <div class="ratio-track"><span id="rx-bar"></span></div>
+                <div class="status-actions" id="rx-actions">
+                  <button class="button button-stop" id="rx-pause">Pause</button>
+                  <button class="text-button" id="rx-stop">Stop</button>
+                </div>
+                <p class="fine-print">Download folder and receiver log</p>
+                <p class="fine-print" id="rx-path"></p>
+                <button class="text-button" id="rx-copy">Copy folder path</button>
+              </div>
+            </section>
+          </div>
         </section>
 
         <section class="tab-panel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" data-panel="settings" hidden>
@@ -198,6 +256,16 @@
               </div>
               <div class="setting-field">
                 <div class="setting-label-row">
+                  <label for="network-adapter">Network adapter</label>
+                  <button class="button button-secondary" id="refresh-adapters" type="button">Refresh</button>
+                </div>
+                <select id="network-adapter" aria-describedby="adapter-note">
+                  <option value="">Automatic (all interfaces)</option>
+                </select>
+                <p class="fine-print" id="adapter-note" role="status"></p>
+              </div>
+              <div class="setting-field">
+                <div class="setting-label-row">
                   <label for="peer-limit">Peer connections</label>
                   <button class="tip-trigger" type="button" aria-expanded="false" aria-controls="peer-tip" aria-label="About peer connections">i</button>
                   <p class="setting-tip" id="peer-tip" hidden>This is the maximum number of peer connections for your share. More peers can improve the chance of a connection and allow more simultaneous uploads, but use more memory, network sockets, and bandwidth. It cannot make your internet connection faster. A smaller limit is gentler on older computers or busy networks.</p>
@@ -245,16 +313,20 @@
                 <button class="tip-trigger" type="button" aria-expanded="false" aria-controls="upnp-tip" aria-label="About automatic port forwarding">i</button>
                 <input id="enable-upnp" type="checkbox" checked />
                 <label class="toggle" for="enable-upnp" aria-hidden="true"></label>
-                <p class="setting-tip toggle-tip" id="upnp-tip" hidden>When supported, UPnP asks your router to forward the torrent’s incoming peer port. This often helps friends get past “requesting info,” especially when your router blocks incoming connections. Your router may reject the request; this does not bypass a VPN, carrier-grade NAT, or every firewall. It makes the BitTorrent listening port reachable from the internet while seeding. Turn it off if you do not want the app to change router port mappings.</p>
+                <p class="setting-tip toggle-tip" id="upnp-tip" hidden>When supported, UPnP or NAT-PMP asks your router to forward the torrent’s incoming peer port. This often helps friends get past “requesting info,” especially when your router blocks incoming connections. Your router may reject the request; this does not bypass a VPN, carrier-grade NAT, or every firewall. It makes the BitTorrent listening port reachable from the internet while seeding. Turn it off if you do not want the app to change router port mappings.</p>
               </div>
               <div class="toggle-setting">
-                <label class="toggle-copy" for="compact-magnet"><strong>Short magnet link</strong><small>Leave tracker addresses out of the link</small></label>
-                <button class="tip-trigger" type="button" aria-expanded="false" aria-controls="compact-tip" aria-label="About short magnet links">i</button>
+                <label class="toggle-copy" for="compact-magnet"><strong>Short magnet links</strong><small>Omit trackers. Requires DHT on both devices.</small></label>
                 <input id="compact-magnet" type="checkbox" />
                 <label class="toggle" for="compact-magnet" aria-hidden="true"></label>
-                <p class="setting-tip toggle-tip" id="compact-tip" hidden>This removes every tracker address from the magnet, which can make it much shorter. It only works for discovery when DHT is enabled on both ends; your friend’s client must support DHT. If DHT is off, the app will not let you create a tracker-free magnet. Tracker addresses are still used by your seeder, but your friend will not receive them in the link.</p>
               </div>
-              <p class="compact-requirement" id="compact-requirement" hidden>Turn on DHT to use a short magnet link.</p>
+              <div class="toggle-setting">
+                <label class="toggle-copy" for="debug-mode"><strong>Debug mode</strong><small>Log network events to log.txt for this session. Includes IP addresses and tracker hosts.</small></label>
+                <input id="debug-mode" type="checkbox" />
+                <label class="toggle" for="debug-mode" aria-hidden="true"></label>
+              </div>
+              <p class="settings-footnote" id="debug-path" role="status" style="overflow-wrap:anywhere;user-select:text" hidden></p>
+              <p class="compact-requirement" id="discovery-note" hidden></p>
               <p class="settings-footnote">The default tracker set and DHT are enabled for peer discovery. Trackers and peers can see your IP address. File contents stay on your device until sent directly to peers.</p>
             </section>
           </div>
@@ -282,9 +354,9 @@
               <ol class="troubleshoot-list">
                 <li>Make sure your share says <strong>Seeding</strong> and your computer stays awake.</li>
                 <li>Send the complete magnet link again. If you changed trackers or settings, create a new torrent and send its new link.</li>
-                <li>Settings start with the same four trackers and DHT enabled as the working Python version. If you changed discovery settings, create a fresh torrent so the magnet contains the current trackers. If you use a short magnet link, DHT must be enabled in your friend’s client too.</li>
-                <li>Keep <strong>Ask router to open a port</strong> enabled, allow Torrent Share through Windows Firewall, and ensure TCP port 6881 is not already in use. Some routers, VPNs, or mobile networks block incoming connections; UPnP cannot fix every network.</li>
-                <li>As a last resort, manually forward TCP port 6881 in your router or try a different network. The app cannot verify whether the port is reachable.</li>
+                <li>The magnet includes the trackers configured when you started seeding. If you use DHT without trackers, your friend’s client also needs DHT enabled.</li>
+                <li>Check the peer port on the Share tab. The app prefers 6881 and can select another port when it is busy. A listening port on your device does not guarantee that a remote peer can reach it.</li>
+                <li>If the recipient still sees no connections, check whether your router, VPN or mobile network allows incoming connections. The app supports TCP and tries to listen for µTP on the same UDP port.</li>
               </ol>
             </section>
             <section class="help-card help-wide">
