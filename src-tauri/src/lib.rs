@@ -1,3 +1,11 @@
+mod adapters;
+mod diagnostics;
+mod worker;
+enum Engine {
+    Native(ActiveShare),
+    Libtorrent(worker::Worker),
+}
+
 use std::{
     collections::HashSet,
     fs::OpenOptions,
@@ -10,7 +18,7 @@ use std::{
 };
 
 use librqbit::{
-    AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerOptions, ManagedTorrent, Session,
+    AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerMode, ListenerOptions, ManagedTorrent, Session,
     SessionOptions, limits::LimitsConfig,
 };
 use serde::Serialize;
@@ -25,7 +33,8 @@ const ALLOWED_PIECE_LENGTHS: [u32; 4] = [262_144, 1_048_576, 4_194_304, 16_777_2
 
 #[derive(Default)]
 struct AppState {
-    share: tokio::sync::Mutex<Option<ActiveShare>>,
+    source: std::sync::Mutex<Option<PathBuf>>,
+    share: tokio::sync::Mutex<Option<Engine>>,
 }
 
 struct ActiveShare {
@@ -269,11 +278,13 @@ fn ratio_percent(uploaded: u64, total: u64) -> f64 {
     }
 }
 
-fn magnet_link(mut magnet: librqbit::Magnet, compact: bool) -> String {
-    if compact {
-        magnet.trackers.clear();
+fn magnet_link(created: &librqbit::CreateTorrentResult) -> String {
+    let mut link = format!("magnet:?xt=urn:btih:{}", created.info_hash().as_string());
+    for tracker in created.as_magnet().trackers {
+        link.push_str("&tr=");
+        link.extend(url::form_urlencoded::byte_serialize(tracker.as_bytes()));
     }
-    magnet.to_string()
+    link
 }
 
 fn serialize_compatible_torrent(
@@ -752,6 +763,17 @@ async fn fetch_tracker_list_command(url: String) -> Result<Vec<String>, String> 
     fetch_tracker_list(&url).await
 }
 
+async fn create_metainfo(source:&Path,trackers:Vec<String>,piece_length:u32)
+    -> Result<(librqbit::CreateTorrentResult,Vec<u8>,u64),String> {
+    let mut created = librqbit::create_torrent(source, CreateTorrentOptions {
+        name:None, trackers, piece_length:Some(piece_length)
+    }, &librqbit::spawn_utils::BlockingSpawner::new(1)).await
+        .map_err(|e|format!("Could not create the torrent: {e:#}"))?;
+    let total = source_size(source)?;
+    let bytes = serialize_compatible_torrent(&mut created,total)?;
+    Ok((created,bytes,total))
+}
+
 #[tauri::command]
 async fn create_share(
     app: tauri::AppHandle,
@@ -763,8 +785,8 @@ async fn create_share(
     upload_limit_kib: u32,
     dht_enabled: bool,
     upnp_enabled: bool,
-    compact_magnet: bool,
     network_acknowledged: bool,
+    bind_ip: Option<Ipv4Addr>,
 ) -> Result<ShareSnapshot, String> {
     if !network_acknowledged {
         return Err("Confirm the network-visibility notice before starting a share.".to_string());
@@ -795,16 +817,13 @@ async fn create_share(
             "Add at least one tracker or enable DHT so peers can find this share.".to_string(),
         );
     }
-    if compact_magnet && !dht_enabled {
-        return Err(
-            "A short magnet link needs DHT enabled because it omits tracker addresses.".to_string(),
-        );
-    }
 
     let mut active = state.share.lock().await;
     if active.is_some() {
         return Err("Stop and clear the current share before creating another one.".to_string());
     }
+    adapters::validate(bind_ip)?;
+    diagnostics::check_source(&path)?;
     let data_dir = app
         .path()
         .app_data_dir()
@@ -828,6 +847,37 @@ async fn create_share(
         .and_then(|value| value.to_str())
         .unwrap_or("Shared files")
         .to_string();
+    // Windows can allow two wildcard binds. A second listener can then receive
+    // handshakes for the wrong torrent, leaving the client waiting for metadata.
+    let port = if tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, DEFAULT_PEER_PORT))
+        .await
+        .is_ok()
+        || std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, DEFAULT_PEER_PORT)).is_err()
+    {
+        std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED,0))
+            .and_then(|socket|socket.local_addr()).map_err(|e|e.to_string())?.port()
+    } else {
+        DEFAULT_PEER_PORT
+    };
+    diagnostics::record(&format!("create_share bind_ip={bind_ip:?} requested_port={port} default_busy={} trackers={} dht={dht_enabled} router_mapping={upnp_enabled} peer_limit={peer_limit} upload_kib={upload_limit_kib} piece_length={piece_length} folder={}",port != DEFAULT_PEER_PORT,trackers.len(),path.is_dir()));
+    if !worker::IMAGE.is_empty() {
+        let (created, bytes, total) = create_metainfo(&path, trackers, piece_length).await?;
+        let magnet = magnet_link(&created);
+        let options = serde_json::json!({
+            "bind_ip":bind_ip, "port":port, "dht":dht_enabled, "mapping":upnp_enabled,
+            "peers":peer_limit, "limit":upload_limit_kib.saturating_mul(1024),
+            "name":name, "length":bytes.len(), "parent":path.parent().ok_or("Missing parent directory")?,
+            "debug":diagnostics::enabled(), "log":peer_log_path
+        });
+        let (worker,result) = tokio::task::spawn_blocking(move || -> Result<_,String> {
+            let mut worker = worker::Worker::start(&data_dir,options,bytes,name,magnet,total)?;
+            let result = worker.status("status")?;
+            Ok((worker,result))
+        }).await.map_err(|e|e.to_string())??;
+        *state.source.lock().unwrap() = path.canonicalize().ok();
+        *active = Some(Engine::Libtorrent(worker));
+        return Ok(result);
+    }
     let running_executable = std::env::current_exe()
         .map_err(|error| format!("Could not locate the running app: {error}"))?;
     let staged_source =
@@ -838,7 +888,8 @@ async fn create_share(
         session_options.dht = None;
     }
     session_options.listen = Some(ListenerOptions {
-        listen_addr: (Ipv6Addr::UNSPECIFIED, DEFAULT_PEER_PORT).into(),
+        mode: ListenerMode::TcpAndUtp,
+        listen_addr: (Ipv6Addr::UNSPECIFIED, port).into(),
         enable_upnp_port_forwarding: upnp_enabled,
         ..ListenerOptions::default()
     });
@@ -862,37 +913,8 @@ async fn create_share(
             return Err(message);
         }
     };
-    let mut created = match librqbit::create_torrent(
-        source_to_seed,
-        CreateTorrentOptions {
-            name: None,
-            trackers,
-            piece_length: Some(piece_length),
-        },
-        &librqbit::spawn_utils::BlockingSpawner::new(1),
-    )
-    .await
-    {
-        Ok(created) => created,
-        Err(error) => {
-            session.stop().await;
-            let error = format!("Could not create or start the torrent: {error:#}");
-            return Err(cleanup_staged_source_error(error, staged_source.as_deref()));
-        }
-    };
-    let total_bytes = match source_size(source_to_seed) {
-        Ok(total_bytes) => total_bytes,
-        Err(error) => {
-            session.stop().await;
-            let message = format!("Could not measure the content for its torrent: {error}");
-            return Err(cleanup_staged_source_error(
-                message,
-                staged_source.as_deref(),
-            ));
-        }
-    };
-    let torrent_bytes = match serialize_compatible_torrent(&mut created, total_bytes) {
-        Ok(bytes) => bytes,
+    let (created, torrent_bytes, _) = match create_metainfo(source_to_seed, trackers, piece_length).await {
+        Ok(data) => data,
         Err(error) => {
             session.stop().await;
             return Err(cleanup_staged_source_error(error, staged_source.as_deref()));
@@ -930,7 +952,7 @@ async fn create_share(
             ));
         }
     };
-    let magnet = magnet_link(created.as_magnet(), compact_magnet);
+    let magnet = magnet_link(&created);
     let peer_log_error = Arc::new(std::sync::Mutex::new(None));
     let peer_log_task = start_peer_logger(
         Arc::clone(&torrent),
@@ -949,7 +971,9 @@ async fn create_share(
         staged_source,
     };
     let result = snapshot(&share);
-    *active = Some(share);
+    diagnostics::snapshot(&result);
+    *state.source.lock().unwrap() = path.canonicalize().ok();
+    *active = Some(Engine::Native(share));
     Ok(result)
 }
 
@@ -970,10 +994,11 @@ async fn save_torrent_file(state: State<'_, AppState>, output_path: String) -> R
     let active = state.share.lock().await;
     let torrent_bytes = active
         .as_ref()
-        .map(|share| Arc::clone(&share.torrent_bytes))
+        .map(|share| match share { Engine::Native(s)=>Arc::clone(&s.torrent_bytes),Engine::Libtorrent(w)=>Arc::clone(&w.bytes) })
         .ok_or_else(|| "There is no active share to save.".to_string())?;
     drop(active);
 
+    diagnostics::record(&format!("torrent export requested bytes={}",torrent_bytes.len()));
     let path = PathBuf::from(output_path);
     if !path
         .extension()
@@ -982,28 +1007,44 @@ async fn save_torrent_file(state: State<'_, AppState>, output_path: String) -> R
         return Err("Choose a file name ending in .torrent.".to_string());
     }
     tokio::task::spawn_blocking(move || {
-        std::fs::write(&path, torrent_bytes.as_slice())
+        write_torrent_file(&path, torrent_bytes.as_slice())
             .map_err(|error| format!("Could not save {}: {error}", path.display()))
     })
     .await
     .map_err(|error| format!("Could not save the .torrent file: {error}"))?
+    .inspect(|_| diagnostics::record("torrent export succeeded"))
+    .inspect_err(|_| diagnostics::record("torrent export failed"))
+}
+
+fn write_torrent_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[tauri::command]
 async fn get_share_status(state: State<'_, AppState>) -> Result<ShareSnapshot, String> {
-    let active = state.share.lock().await;
-    active
-        .as_ref()
-        .map(snapshot)
-        .ok_or_else(|| "There is no active share.".to_string())
+    let mut active = state.share.lock().await;
+    let share = match active.as_mut().ok_or("There is no active share.")? {
+        Engine::Native(s)=>s,
+        Engine::Libtorrent(w)=>return w.status("status"),
+    };
+    let status = snapshot(share);
+    diagnostics::snapshot(&status);
+    Ok(status)
 }
 
 #[tauri::command]
 async fn toggle_seeding(state: State<'_, AppState>) -> Result<ShareSnapshot, String> {
-    let active = state.share.lock().await;
-    let share = active
-        .as_ref()
-        .ok_or_else(|| "There is no active share.".to_string())?;
+    let mut active = state.share.lock().await;
+    let share = match active.as_mut().ok_or("There is no active share.")? {
+        Engine::Native(s)=>s,
+        Engine::Libtorrent(w)=>return w.status("toggle"),
+    };
     if share.torrent.is_paused() {
         share
             .session
@@ -1017,19 +1058,34 @@ async fn toggle_seeding(state: State<'_, AppState>) -> Result<ShareSnapshot, Str
             .await
             .map_err(|error| format!("Could not stop seeding: {error:#}"))?;
     }
-    Ok(snapshot(share))
+    let status = snapshot(share);
+    diagnostics::snapshot(&status);
+    Ok(status)
 }
 
 #[tauri::command]
-async fn clear_share(state: State<'_, AppState>) -> Result<(), String> {
+async fn clear_share(state: State<'_, AppState>) -> Result<Option<String>, String> {
     let mut active = state.share.lock().await;
-    if let Some(share) = active.take() {
-        share.session.stop().await;
-        if let Some(staged_source) = &share.staged_source {
-            remove_staged_source(staged_source)?;
+    let Some(engine) = active.take() else {
+        return Ok(None);
+    };
+    diagnostics::record("clear_share");
+    *state.source.lock().unwrap() = None;
+    let mut share = match engine {
+        Engine::Native(s)=>s,
+        Engine::Libtorrent(w)=>{
+            tokio::task::spawn_blocking(move||drop(w)).await.map_err(|e|e.to_string())?;
+            return Ok(None)
         }
+    };
+    share.session.stop().await;
+    if let Some(staged_source) = &share.staged_source {
+        if let Err(error) = remove_staged_source(staged_source) {
+            return Ok(Some(error));
+        }
+        share.staged_source = None;
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1037,7 +1093,11 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
+        .manage(worker::Receiver::default())
         .invoke_handler(tauri::generate_handler![
+            worker::receive_command,
+            adapters::network_adapters,
+            diagnostics::set_debug_mode,
             parse_tracker_list_command,
             fetch_tracker_list_command,
             get_source_info,
@@ -1058,13 +1118,28 @@ mod tests {
         PeerDownloadLogEntry, append_peer_download_log_entry, format_bytes, is_public_ip,
         magnet_link, parse_tracker_list, paths_refer_to_same_file, peer_ip, ratio_percent,
         read_peer_download_log, remove_staged_source, serialize_compatible_torrent, source_size,
-        stage_source_for_seeding,
+        stage_source_for_seeding, write_torrent_file,
     };
     use std::{
         fs,
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn torrent_export_preserves_an_existing_file() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("torrent-share-export-{unique}.torrent"));
+        write_torrent_file(&path, b"original").unwrap();
+        let error = write_torrent_file(&path, b"replacement").unwrap_err();
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(bytes, b"original");
+    }
 
     #[test]
     fn tracker_lists_trim_comments_and_deduplicate() {
@@ -1095,7 +1170,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn serialized_torrent_file_round_trips_to_the_same_info_hash() {
+    async fn magnet_preserves_the_metainfo_hash_and_tracker_query_parameters() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock")
@@ -1106,17 +1181,26 @@ mod tests {
         ));
         fs::write(&path, b"torrent metainfo").expect("write source file");
 
-        let created = librqbit::create_torrent(
+        let trackers = vec![
+            "https://tracker.example/announce?key=a+b&token=%23".to_string(),
+            "udp://tracker.example:6969/announce".to_string(),
+        ];
+        let mut created = librqbit::create_torrent(
             &path,
-            librqbit::CreateTorrentOptions::default(),
+            librqbit::CreateTorrentOptions {
+                trackers: trackers.clone(),
+                ..Default::default()
+            },
             &librqbit::spawn_utils::BlockingSpawner::new(1),
         )
         .await
         .expect("create torrent");
-        let bytes = created.as_bytes().expect("serialize torrent file");
+        let bytes = serialize_compatible_torrent(&mut created, b"torrent metainfo".len() as u64)
+            .expect("serialize torrent file");
         let decoded = librqbit::torrent_from_bytes(&bytes).expect("parse torrent file");
-
-        assert_eq!(decoded.info_hash, created.info_hash());
+        let magnet = librqbit::Magnet::parse(&magnet_link(&created)).expect("parse magnet");
+        assert_eq!(magnet.as_id20(), Some(decoded.info_hash));
+        assert_eq!(magnet.trackers, trackers);
         fs::remove_file(path).expect("remove source file");
     }
 
@@ -1307,18 +1391,6 @@ mod tests {
         fs::remove_dir(source.join("nested")).expect("remove nested source folder");
         fs::remove_dir(source).expect("remove source folder");
         fs::remove_dir(root).expect("remove test root");
-    }
-
-    #[test]
-    fn compact_magnet_omits_trackers_but_keeps_them_by_default() {
-        let source = "magnet:?xt=urn:btih:a621779b5e3d486e127c3efbca9b6f8d135f52e5&tr=udp://tracker.example:6969/announce";
-        let magnet = librqbit::Magnet::parse(source).unwrap();
-        let regular = magnet_link(magnet, false);
-        let compact = magnet_link(librqbit::Magnet::parse(source).unwrap(), true);
-        assert!(regular.contains("&tr=udp://tracker.example:6969/announce"));
-        assert!(!compact.contains("&tr="));
-        assert!(compact.starts_with("magnet:?xt=urn:btih:"));
-        assert!(compact.len() < regular.len());
     }
 
     #[test]
