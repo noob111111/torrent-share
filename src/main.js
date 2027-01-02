@@ -17,7 +17,7 @@ const elementIds = [
   "pick-file", "pick-folder", "content-card", "panel-share", "selected-file", "selected-file-name", "selected-file-path",
   "selected-file-size", "clear-selection", "tracker-input", "add-tracker", "tracker-list",
   "tracker-list-url", "import-trackers", "peer-limit", "upload-limit", "piece-length",
-  "enable-dht", "enable-upnp", "network-acknowledgment", "create-share", "form-message",
+  "enable-dht", "enable-upnp", "debug-mode", "debug-mode-status", "network-acknowledgment", "create-share", "form-message",
   "status-pill", "empty-state", "share-status", "share-name", "content-size", "peer-port", "magnet-link",
   "peer-count", "peer-empty", "peer-list", "compact-magnet", "compact-requirement",
   "download-log-details", "download-log-count", "download-log-path", "copy-log-path", "download-log-empty",
@@ -36,6 +36,7 @@ let statusTimer;
 let sourceLookup = 0;
 let peerLabels = loadPeerLabels();
 let peerDownloadLog;
+let debugModeEnabled = false;
 
 function loadPeerLabels() {
   try {
@@ -85,10 +86,64 @@ function restoreSettings() {
   elements["tracker-list-url"].value = listUrl || DEFAULT_TRACKER_LIST;
 }
 
+async function initializeDebugMode() {
+  elements["debug-mode"].disabled = true;
+  try {
+    const legacyEnabled = localStorage.getItem("torrent-share.debugMode") === "true";
+    const snapshot = await invoke("initialize_debug_mode", { legacyEnabled });
+    localStorage.removeItem("torrent-share.debugMode");
+    debugModeEnabled = snapshot.enabled;
+    elements["debug-mode"].checked = snapshot.enabled;
+    elements["debug-mode-status"].dataset.kind = snapshot.error ? "error" : "";
+    elements["debug-mode-status"].textContent = snapshot.error
+      ? snapshot.error
+      : snapshot.enabled
+        ? `Debug mode is active. Startup logs are being written to ${snapshot.log_path || "log.txt"}.`
+        : "Debug mode is off.";
+  } catch (error) {
+    elements["debug-mode-status"].dataset.kind = "error";
+    elements["debug-mode-status"].textContent = `Couldn't read debug mode: ${error}`;
+  } finally {
+    elements["debug-mode"].disabled = false;
+  }
+}
+
+async function setDebugMode(enabled) {
+  elements["debug-mode-status"].dataset.kind = "";
+  debugModeEnabled = enabled;
+  elements["debug-mode-status"].textContent = enabled
+    ? "Restarting with Debug mode on. Startup logging will begin before the app opens…"
+    : "Restarting with Debug mode off…";
+  try {
+    await invoke("set_debug_mode", { enabled });
+  } catch (error) {
+    debugModeEnabled = !enabled;
+    elements["debug-mode"].checked = !enabled;
+    elements["debug-mode-status"].dataset.kind = "error";
+    elements["debug-mode-status"].textContent = `Couldn't change Debug mode: ${error}`;
+  }
+}
+
 function showMessage(message, kind = "info") {
   elements["form-message"].textContent = message;
   elements["form-message"].dataset.kind = kind;
 }
+
+function reportDebugEvent(event) {
+  if (!debugModeEnabled) return;
+  void invoke("write_debug_event", { event }).catch((error) => {
+    console.error("Could not write Torrent Share debug event:", error);
+  });
+}
+
+window.addEventListener("error", (event) => {
+  reportDebugEvent(
+    `Frontend error: ${event.message} at ${event.filename}:${event.lineno}:${event.colno}`,
+  );
+});
+window.addEventListener("unhandledrejection", (event) => {
+  reportDebugEvent(`Unhandled frontend rejection: ${String(event.reason)}`);
+});
 
 function basename(path) {
   return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
@@ -275,6 +330,7 @@ async function refreshStatus() {
   try {
     renderStatus(await invoke("get_share_status"));
   } catch (error) {
+    reportDebugEvent(`Could not refresh share status: ${String(error)}`);
     elements["share-message"].textContent = String(error);
     setStatus("Status unavailable", "error");
   }
@@ -294,6 +350,7 @@ async function chooseSource(directory) {
     if (typeof selection !== "string") return;
     await selectSource(selection);
   } catch (error) {
+    reportDebugEvent(`Could not open the file picker: ${String(error)}`);
     showMessage(`Couldn't open the picker: ${error}`, "error");
   }
 }
@@ -304,6 +361,7 @@ async function selectSource(selection) {
     return;
   }
   sourcePath = selection;
+  reportDebugEvent(`Selected source: ${selection}`);
   const lookup = ++sourceLookup;
   elements["selected-file-name"].textContent = basename(selection);
   elements["selected-file-path"].textContent = selection;
@@ -318,6 +376,7 @@ async function selectSource(selection) {
       elements["selected-file-size"].textContent = sourceInfo.size_human;
     }
   } catch (error) {
+    reportDebugEvent(`Could not inspect selected source ${selection}: ${String(error)}`);
     if (lookup === sourceLookup) {
       sourcePath = "";
       elements["selected-file"].hidden = true;
@@ -336,6 +395,7 @@ function handleDropEvent(event) {
   }
   elements["content-card"].classList.remove("is-drag-over");
   if (type !== "drop" || !shareTabActive) return;
+  reportDebugEvent(`File drop received: ${JSON.stringify(paths)}`);
   if (paths.length !== 1) {
     showMessage("Drop one file or folder at a time.", "error");
     return;
@@ -401,6 +461,9 @@ async function importTrackers() {
 
 async function createShare() {
   if (!sourcePath) return;
+  reportDebugEvent(
+    `Create share requested: path=${sourcePath}; trackers=${JSON.stringify(trackerUrls)}; pieceLength=${elements["piece-length"].value}; peerLimit=${elements["peer-limit"].value}; uploadLimitKiB=${elements["upload-limit"].value}; dht=${elements["enable-dht"].checked}; upnp=${elements["enable-upnp"].checked}; compactMagnet=${elements["compact-magnet"].checked}`,
+  );
   activeShare = true;
   updateCreateButton();
   elements["copy-feedback"].textContent = "";
@@ -430,6 +493,7 @@ async function createShare() {
     clearInterval(statusTimer);
     statusTimer = setInterval(refreshStatus, 1000);
   } catch (error) {
+    reportDebugEvent(`Create share failed: ${String(error)}`);
     activeShare = false;
     setStatus("Not sharing", "idle");
     showMessage(String(error), "error");
@@ -443,6 +507,7 @@ async function toggleSeeding() {
   try {
     renderStatus(await invoke("toggle_seeding"));
   } catch (error) {
+    reportDebugEvent(`Could not toggle seeding: ${String(error)}`);
     elements["share-message"].textContent = String(error);
   }
 }
@@ -460,6 +525,7 @@ async function clearShare() {
     showMessage("The share was cleared. Your original files were not changed.", "success");
     updateCreateButton();
   } catch (error) {
+    reportDebugEvent(`Could not clear share: ${String(error)}`);
     showMessage(String(error), "error");
   }
 }
@@ -509,8 +575,10 @@ elements["save-torrent"].addEventListener("click", async () => {
     });
     if (!outputPath) return;
     await invoke("save_torrent_file", { outputPath });
+    reportDebugEvent(`Saved torrent file: ${outputPath}`);
     elements["torrent-feedback"].textContent = `Saved ${basename(outputPath)}`;
   } catch (error) {
+    reportDebugEvent(`Could not save torrent file: ${String(error)}`);
     elements["share-message"].textContent = String(error);
   }
 });
@@ -555,6 +623,9 @@ for (const control of ["peer-limit", "upload-limit", "piece-length", "enable-dht
   });
 }
 elements["network-acknowledgment"].addEventListener("change", updateCreateButton);
+elements["debug-mode"].addEventListener("change", () => {
+  void setDebugMode(elements["debug-mode"].checked);
+});
 void getCurrentWebview().onDragDropEvent(handleDropEvent).catch((error) => {
   showMessage(`File drag and drop is unavailable: ${error}`, "error");
 });
@@ -562,5 +633,6 @@ void getCurrentWebview().onDragDropEvent(handleDropEvent).catch((error) => {
 restoreSettings();
 renderTrackers();
 updateCreateButton();
+void initializeDebugMode();
 void refreshPeerDownloadLog();
 setInterval(refreshPeerDownloadLog, 2000);

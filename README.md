@@ -2,6 +2,10 @@
 
 A local-first desktop app for creating a torrent from a file or folder, sharing its magnet link, and controlling how long it seeds. The desktop shell and torrent engine are Rust (Tauri 2 and librqbit); the interface is a small Vite frontend.
 
+## License
+
+Torrent Share is distributed under the MIT License; see [LICENSE](LICENSE). Third-party dependencies remain subject to their own licenses.
+
 ## Features
 
 - Create and seed a torrent from a file or folder, with local content-size and file-check progress.
@@ -10,6 +14,7 @@ A local-first desktop app for creating a torrent from a file or folder, sharing 
 - Configure individual trackers or import a plain-text tracker list. The default setup includes four public trackers, DHT, local peer discovery, UPnP, and TCP port 6881 to help peers find and connect to each other.
 - See current peer addresses, upload speed, total uploaded data, and upload ratio.
 - Keep a local JSON Lines log of peer addresses that receive data. The log survives app restarts and share clearing.
+- Optional Debug mode writes detailed Rust/torrent-engine traces and app errors to `log.txt` for diagnosing peer discovery and downloads.
 - Use a dark desktop UI with separate Share, Settings, and Help tabs, including detailed setting explanations.
 
 ## Run it
@@ -55,7 +60,9 @@ npm.cmd test
 4. Read and accept the network visibility notice, then create the torrent. Copy the magnet link or save a `.torrent` file to share it.
 5. Use **Stop seeding** at any time. **Clear** stops the torrent session and clears its in-app state; your original files are left untouched.
 
-The app handles one share at a time. Tracker URLs and settings are stored in the app's local webview storage. The Help tab contains the quick start and troubleshooting notes; it is not shown on the Share tab.
+The app handles one share at a time. Tracker URLs and transfer settings are stored in the app's local webview storage; the Debug mode preference is stored in the native app-data folder so it can be applied before the UI loads. The Help tab contains the quick start and troubleshooting notes; it is not shown on the Share tab.
+
+To investigate a friend stuck at “requesting info” or a download that stays at 0%, open **Settings → Debug logging** and turn on **Debug mode**. The app restarts, enabling detailed logging before startup, then you can reproduce the issue. Restarting stops any active share, which you will need to select and start again. Turn Debug mode off when finished; that also restarts the app and stops logging. Send the resulting `log.txt` to whoever is helping diagnose it. Portable builds put the file beside the executable; installed builds put it on the Desktop. If that folder cannot be written, the app tries the other location. The log appends across runs and is not automatically deleted. It can contain local file paths, tracker URLs, torrent info hashes, peer IP addresses, network errors, and detailed torrent-engine activity; review it for information you do not want to share.
 
 The Share tab lists currently connected peer IP addresses and ports. Its bottom **Peer download log** panel is collapsed by default and shows known peer IPs with observed upload totals, record counts, and last-seen times when expanded. You can give each IP a name and assign multiple IPs to the same group (for example, when a person has a dynamic IP). Names and groups are saved locally in the app's webview storage. The panel also shows the log file path and a button to copy it. The app checks live peer upload counters every 10 ms and appends an address, timestamp, torrent name, and bytes observed once a peer has received data. The file is stored in Torrent Share's per-user app-data folder and remains after clearing a share or closing the app.
 

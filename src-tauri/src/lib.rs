@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -15,6 +15,7 @@ use librqbit::{
 };
 use serde::Serialize;
 use tauri::{Manager, State};
+use tracing_subscriber::fmt::MakeWriter;
 use url::Url;
 
 const DEFAULT_PEER_PORT: u16 = 6881;
@@ -26,6 +27,294 @@ const ALLOWED_PIECE_LENGTHS: [u32; 4] = [262_144, 1_048_576, 4_194_304, 16_777_2
 #[derive(Default)]
 struct AppState {
     share: tokio::sync::Mutex<Option<ActiveShare>>,
+    debug_log: Arc<DebugLog>,
+}
+
+#[derive(Default)]
+struct DebugLog {
+    state: Mutex<DebugLogState>,
+}
+
+#[derive(Default)]
+struct DebugLogState {
+    enabled: bool,
+    file: Option<std::fs::File>,
+    path: Option<PathBuf>,
+    tracing_setup_error: Option<String>,
+    last_error: Option<String>,
+}
+
+struct DebugLogMakeWriter(Arc<DebugLog>);
+
+struct DebugLogEventWriter {
+    logger: Arc<DebugLog>,
+    event: Vec<u8>,
+}
+
+impl DebugLog {
+    fn set_enabled(
+        &self,
+        enabled: bool,
+        preferred_directory: &Path,
+        fallback_directory: &Path,
+    ) -> Result<Option<PathBuf>, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "The debug log is unavailable because its lock failed.".to_string())?;
+        if !enabled {
+            let write_result = if state.enabled {
+                write_debug_log_locked(&mut state, b"--- Debug mode disabled ---\n")
+            } else {
+                Ok(())
+            };
+            state.enabled = false;
+            state.file = None;
+            write_result?;
+            return Ok(state.path.clone());
+        }
+        if state.enabled {
+            return Ok(state.path.clone());
+        }
+
+        let (path, file) = match open_debug_log(preferred_directory).or_else(|preferred_error| {
+                open_debug_log(fallback_directory).map_err(|fallback_error| {
+                    format!(
+                        "Could not create log.txt beside the app ({preferred_error}) or on the Desktop ({fallback_error})."
+                    )
+                })
+            }) {
+            Ok(opened) => opened,
+            Err(error) => {
+                state.last_error = Some(error.clone());
+                return Err(error);
+            }
+        };
+        state.path = Some(path.clone());
+        state.file = Some(file);
+        state.enabled = true;
+        state.last_error = None;
+        let setup_result = (|| {
+            write_debug_log_locked(
+                &mut state,
+                format!("\n\n--- Debug mode enabled: {} ---\n", timestamp_for_log()).as_bytes(),
+            )?;
+            if let Some(error) = state.tracing_setup_error.clone() {
+                write_debug_log_locked(
+                    &mut state,
+                    format!("WARNING: tracing subscriber setup failed: {error}\n").as_bytes(),
+                )?;
+            }
+            write_debug_log_locked(
+                &mut state,
+                format!("Log file: {}\n", path.display()).as_bytes(),
+            )
+        })();
+        if let Err(error) = setup_result {
+            state.enabled = false;
+            state.file = None;
+            state.last_error = Some(error.clone());
+            return Err(error);
+        }
+        Ok(Some(path))
+    }
+
+    fn status(&self) -> Result<(bool, Option<PathBuf>, Option<String>), String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "The debug log is unavailable because its lock failed.".to_string())?;
+        Ok((state.enabled, state.path.clone(), state.last_error.clone()))
+    }
+
+    fn set_error(&self, error: String) {
+        if let Ok(mut state) = self.state.lock() {
+            state.last_error = Some(error);
+        }
+    }
+
+    fn set_tracing_setup_error(&self, error: Option<String>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.tracing_setup_error = error;
+        }
+    }
+
+    fn write_event(&self, event: &[u8]) -> std::io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| std::io::Error::other("debug log lock is poisoned"))?;
+        if state.enabled {
+            write_debug_log_locked(&mut state, event).map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct DebugModeSnapshot {
+    enabled: bool,
+    log_path: Option<String>,
+    error: Option<String>,
+}
+
+fn debug_mode_config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|directory| directory.join("debug-mode.txt"))
+        .map_err(|error| format!("Could not locate app data folder: {error}"))
+}
+
+fn read_debug_mode(path: &Path) -> Result<bool, String> {
+    match std::fs::read_to_string(path) {
+        Ok(value) => match value.trim() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(format!(
+                "Debug mode setting in {} is invalid.",
+                path.display()
+            )),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "Could not read debug mode setting {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn initialize_debug_mode_preference(
+    path: &Path,
+    legacy_enabled: bool,
+) -> Result<(bool, bool), String> {
+    match std::fs::read_to_string(path) {
+        Ok(value) => match value.trim() {
+            "true" => Ok((true, false)),
+            "false" => Ok((false, false)),
+            _ => Err(format!(
+                "Debug mode setting in {} is invalid.",
+                path.display()
+            )),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            persist_debug_mode(path, legacy_enabled)?;
+            Ok((legacy_enabled, true))
+        }
+        Err(error) => Err(format!(
+            "Could not read debug mode setting {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn persist_debug_mode(path: &Path, enabled: bool) -> Result<(), String> {
+    let directory = path.parent().ok_or_else(|| {
+        "Could not locate app data folder for the debug mode setting.".to_string()
+    })?;
+    std::fs::create_dir_all(directory)
+        .map_err(|error| format!("Could not create app data folder: {error}"))?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|error| {
+            format!(
+                "Could not write debug mode setting {}: {error}",
+                path.display()
+            )
+        })?;
+    file.write_all(if enabled { b"true\n" } else { b"false\n" })
+        .and_then(|()| file.sync_all())
+        .map_err(|error| {
+            format!(
+                "Could not save debug mode setting {}: {error}",
+                path.display()
+            )
+        })
+}
+
+fn debug_log_directories(app: &tauri::AppHandle) -> Result<(PathBuf, PathBuf), String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("Could not locate the app executable: {error}"))?;
+    let executable_directory = executable
+        .parent()
+        .ok_or_else(|| "Could not locate the app executable folder.".to_string())?
+        .to_path_buf();
+    let desktop_directory = app.path().desktop_dir().ok();
+
+    #[cfg(feature = "portable")]
+    let directories = (
+        executable_directory.clone(),
+        desktop_directory.unwrap_or(executable_directory),
+    );
+    #[cfg(not(feature = "portable"))]
+    let directories = (
+        desktop_directory.unwrap_or(executable_directory.clone()),
+        executable_directory,
+    );
+
+    Ok(directories)
+}
+
+fn open_debug_log(directory: &Path) -> Result<(PathBuf, std::fs::File), String> {
+    let path = directory.join("log.txt");
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok((path, file))
+}
+
+fn write_debug_log_locked(state: &mut DebugLogState, bytes: &[u8]) -> Result<(), String> {
+    let path = state
+        .path
+        .as_deref()
+        .map_or_else(|| "log.txt".to_string(), |path| path.display().to_string());
+    let Some(file) = state.file.as_mut() else {
+        return Ok(());
+    };
+    file.write_all(bytes)
+        .and_then(|()| file.flush())
+        .map_err(|error| format!("Could not write debug log {path}: {error}"))
+}
+
+fn timestamp_for_log() -> String {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(now) => format!("unix_ms={}", now.as_millis()),
+        Err(_) => "unix_ms=unavailable".to_string(),
+    }
+}
+
+impl<'a> MakeWriter<'a> for DebugLogMakeWriter {
+    type Writer = DebugLogEventWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        DebugLogEventWriter {
+            logger: Arc::clone(&self.0),
+            event: Vec::new(),
+        }
+    }
+}
+
+impl Write for DebugLogEventWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.event.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for DebugLogEventWriter {
+    fn drop(&mut self) {
+        if let Err(error) = self.logger.write_event(&self.event) {
+            eprintln!("Torrent Share debug log write failed: {error}");
+        }
+    }
 }
 
 struct ActiveShare {
@@ -185,6 +474,7 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 }
 
 async fn fetch_tracker_list(url: &str) -> Result<Vec<String>, String> {
+    tracing::info!(tracker_list_url = %url, "Fetching tracker list");
     let parsed =
         Url::parse(url).map_err(|_| "Enter a valid HTTPS tracker-list URL.".to_string())?;
     if parsed.scheme() != "https"
@@ -207,8 +497,10 @@ async fn fetch_tracker_list(url: &str) -> Result<Vec<String>, String> {
             .collect(),
     };
     if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
+        tracing::warn!(tracker_list_host = %host, ?addresses, "Tracker-list host resolved to non-public IPs");
         return Err("The tracker-list host must resolve only to public IP addresses.".to_string());
     }
+    tracing::debug!(tracker_list_host = %host, ?addresses, "Resolved tracker-list host");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
@@ -221,6 +513,7 @@ async fn fetch_tracker_list(url: &str) -> Result<Vec<String>, String> {
         .await
         .map_err(|error| format!("Could not fetch the tracker list: {error}"))?;
     if !response.status().is_success() {
+        tracing::warn!(status = %response.status(), "Tracker-list server returned an error");
         return Err(format!(
             "The tracker-list server returned {}.",
             response.status()
@@ -243,7 +536,12 @@ async fn fetch_tracker_list(url: &str) -> Result<Vec<String>, String> {
     }
     let text = String::from_utf8(content)
         .map_err(|_| "The tracker list is not valid UTF-8 text.".to_string())?;
-    parse_tracker_list(&text)
+    let trackers = parse_tracker_list(&text)?;
+    tracing::info!(
+        tracker_count = trackers.len(),
+        "Fetched and parsed tracker list"
+    );
+    Ok(trackers)
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -286,12 +584,19 @@ fn serialize_compatible_torrent(
     }
 
     let expected_piece_count =
-        total_bytes / piece_length + u64::from(total_bytes % piece_length != 0);
+        total_bytes / piece_length + u64::from(!total_bytes.is_multiple_of(piece_length));
     let expected_hash_bytes = expected_piece_count
         .checked_mul(20)
         .and_then(|bytes| usize::try_from(bytes).ok())
         .ok_or_else(|| "The torrent has too many pieces to serialize.".to_string())?;
     let pieces = created.meta.info.data.pieces.as_ref();
+    tracing::debug!(
+        total_bytes,
+        piece_length,
+        expected_piece_count,
+        actual_piece_count = pieces.len() / 20,
+        "Validating torrent piece hashes"
+    );
     if pieces.len() % 20 != 0 {
         return Err("The torrent engine returned incomplete piece hashes.".to_string());
     }
@@ -303,6 +608,10 @@ fn serialize_compatible_torrent(
         ));
     }
     if pieces.len() > expected_hash_bytes {
+        tracing::warn!(
+            extra_piece_hashes = (pieces.len() - expected_hash_bytes) / 20,
+            "Removing invalid extra piece hashes produced by the torrent engine"
+        );
         created.meta.info.data.pieces = pieces[..expected_hash_bytes].to_vec().into();
     }
 
@@ -318,6 +627,13 @@ fn serialize_compatible_torrent(
     let parsed = librqbit::torrent_from_bytes(&torrent_bytes)
         .map_err(|error| format!("Could not validate the created torrent: {error}"))?;
     created.meta.info_hash = parsed.info_hash;
+    tracing::info!(
+        info_hash = ?created.info_hash(),
+        torrent_bytes = torrent_bytes.len(),
+        total_bytes,
+        expected_piece_count,
+        "Created and validated torrent metadata"
+    );
     Ok(torrent_bytes)
 }
 
@@ -361,6 +677,19 @@ fn snapshot(share: &ActiveShare) -> ShareSnapshot {
     } else {
         "Checking files"
     };
+    tracing::trace!(
+        torrent = %share.name,
+        status = status_label,
+        paused,
+        total_bytes = stats.total_bytes,
+        checked_bytes = stats.progress_bytes,
+        uploaded_bytes = stats.uploaded_bytes,
+        upload_speed = ?stats.live.as_ref().map(|live| live.upload_speed.to_string()),
+        peer_count = peers.len(),
+        peer_addresses = ?peers.iter().map(|peer| peer.address.as_str()).collect::<Vec<_>>(),
+        error = ?error,
+        "Torrent status snapshot"
+    );
     ShareSnapshot {
         name: share.name.clone(),
         magnet: share.magnet.clone(),
@@ -430,6 +759,12 @@ fn start_peer_logger(
                 if uploaded_bytes == 0 || logged_addresses.contains(&address) {
                     continue;
                 }
+                tracing::info!(
+                    peer_address = %address,
+                    peer_uploaded_bytes = uploaded_bytes,
+                    torrent = %torrent_name,
+                    "Peer upload observed and added to the local history log"
+                );
                 let timestamp_unix_ms =
                     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
                         Ok(duration) => duration.as_millis().min(u64::MAX as u128) as u64,
@@ -766,6 +1101,18 @@ async fn create_share(
     compact_magnet: bool,
     network_acknowledged: bool,
 ) -> Result<ShareSnapshot, String> {
+    tracing::info!(
+        source_path = %source_path,
+        piece_length,
+        peer_limit,
+        upload_limit_kib,
+        dht_enabled,
+        upnp_enabled,
+        compact_magnet,
+        trackers = ?trackers,
+        network_acknowledged,
+        "Starting torrent creation"
+    );
     if !network_acknowledged {
         return Err("Confirm the network-visibility notice before starting a share.".to_string());
     }
@@ -833,6 +1180,12 @@ async fn create_share(
     let staged_source =
         stage_source_for_seeding(&path, &running_executable, &data_dir.join("staged-shares"))?;
     let source_to_seed = staged_source.as_deref().unwrap_or(&path);
+    tracing::info!(
+        source_to_seed = %source_to_seed.display(),
+        temporary_copy = staged_source.is_some(),
+        content_bytes = source_size(source_to_seed).unwrap_or_default(),
+        "Preparing torrent session"
+    );
     let mut session_options = SessionOptions::default();
     if !dht_enabled {
         session_options.dht = None;
@@ -862,6 +1215,14 @@ async fn create_share(
             return Err(message);
         }
     };
+    tracing::info!(
+        listen_port = ?session.announce_port(),
+        dht_enabled,
+        upnp_enabled,
+        peer_limit,
+        upload_limit_kib,
+        "Torrent session started"
+    );
     let mut created = match librqbit::create_torrent(
         source_to_seed,
         CreateTorrentOptions {
@@ -875,6 +1236,7 @@ async fn create_share(
     {
         Ok(created) => created,
         Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "Torrent metadata creation failed");
             session.stop().await;
             let error = format!("Could not create or start the torrent: {error:#}");
             return Err(cleanup_staged_source_error(error, staged_source.as_deref()));
@@ -922,6 +1284,7 @@ async fn create_share(
             }
         },
         Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "Could not add torrent to session");
             session.stop().await;
             let message = format!("Could not create or start the torrent: {error:#}");
             return Err(cleanup_staged_source_error(
@@ -931,6 +1294,12 @@ async fn create_share(
         }
     };
     let magnet = magnet_link(created.as_magnet(), compact_magnet);
+    tracing::info!(
+        magnet = %magnet,
+        torrent_bytes = torrent_bytes.len(),
+        listen_port = ?session.announce_port(),
+        "Torrent is serving and magnet link is ready"
+    );
     let peer_log_error = Arc::new(std::sync::Mutex::new(None));
     let peer_log_task = start_peer_logger(
         Arc::clone(&torrent),
@@ -951,6 +1320,112 @@ async fn create_share(
     let result = snapshot(&share);
     *active = Some(share);
     Ok(result)
+}
+
+#[tauri::command]
+async fn initialize_debug_mode(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    legacy_enabled: bool,
+) -> Result<DebugModeSnapshot, String> {
+    let config_path = debug_mode_config_path(&app)?;
+    let (enabled, migrated) = initialize_debug_mode_preference(&config_path, legacy_enabled)?;
+    if migrated && enabled {
+        let (preferred_directory, fallback_directory) = match debug_log_directories(&app) {
+            Ok(directories) => directories,
+            Err(error) => {
+                let _ = persist_debug_mode(&config_path, false);
+                return Err(error);
+            }
+        };
+        if let Err(error) =
+            state
+                .debug_log
+                .set_enabled(true, &preferred_directory, &fallback_directory)
+        {
+            let _ = persist_debug_mode(&config_path, false);
+            return Err(error);
+        }
+        tracing::info!("Migrated the previous Debug mode setting; restarting for early logging");
+        app.request_restart();
+    }
+
+    let (active, path, log_error) = state.debug_log.status()?;
+    let error = log_error.or_else(|| {
+        (enabled && !active)
+            .then(|| "Debug logging is enabled but log.txt could not be opened.".to_string())
+    });
+    Ok(DebugModeSnapshot {
+        enabled,
+        log_path: path.map(|path| path.display().to_string()),
+        error,
+    })
+}
+
+#[tauri::command]
+async fn set_debug_mode(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let config_path = debug_mode_config_path(&app)?;
+    let previous = read_debug_mode(&config_path)?;
+    persist_debug_mode(&config_path, enabled)?;
+
+    if enabled {
+        let (preferred_directory, fallback_directory) = match debug_log_directories(&app) {
+            Ok(directories) => directories,
+            Err(error) => {
+                let _ = persist_debug_mode(&config_path, previous);
+                return Err(error);
+            }
+        };
+        if let Err(error) =
+            state
+                .debug_log
+                .set_enabled(true, &preferred_directory, &fallback_directory)
+        {
+            let _ = persist_debug_mode(&config_path, previous);
+            return Err(error);
+        }
+        tracing::info!(
+            enabled,
+            "Debug mode changed; restarting with startup logging enabled"
+        );
+    } else {
+        tracing::info!(
+            enabled,
+            "Debug mode changed; restarting with logging disabled"
+        );
+        if let Err(error) = state
+            .debug_log
+            .set_enabled(false, Path::new(""), Path::new(""))
+        {
+            state.debug_log.set_error(error);
+        }
+    }
+
+    app.request_restart();
+    Ok(())
+}
+
+#[tauri::command]
+async fn write_debug_event(state: State<'_, AppState>, event: String) -> Result<(), String> {
+    const MAX_EVENT_BYTES: usize = 16 * 1024;
+    let event = if event.len() > MAX_EVENT_BYTES {
+        let mut end = MAX_EVENT_BYTES;
+        while !event.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{} [event truncated]", &event[..end])
+    } else {
+        event
+    };
+    let event = format!("{} frontend: {}\n", timestamp_for_log(), event.trim_end());
+    state
+        .debug_log
+        .write_event(event.as_bytes())
+        .map_err(|error| format!("Could not write debug event: {error}"))
 }
 
 #[tauri::command]
@@ -981,9 +1456,17 @@ async fn save_torrent_file(state: State<'_, AppState>, output_path: String) -> R
     {
         return Err("Choose a file name ending in .torrent.".to_string());
     }
+    tracing::info!(
+        output_path = %path.display(),
+        torrent_bytes = torrent_bytes.len(),
+        "Saving torrent file"
+    );
     tokio::task::spawn_blocking(move || {
         std::fs::write(&path, torrent_bytes.as_slice())
-            .map_err(|error| format!("Could not save {}: {error}", path.display()))
+            .map_err(|error| {
+                tracing::error!(output_path = %path.display(), error = %error, "Could not save torrent file");
+                format!("Could not save {}: {error}", path.display())
+            })
     })
     .await
     .map_err(|error| format!("Could not save the .torrent file: {error}"))?
@@ -1005,12 +1488,14 @@ async fn toggle_seeding(state: State<'_, AppState>) -> Result<ShareSnapshot, Str
         .as_ref()
         .ok_or_else(|| "There is no active share.".to_string())?;
     if share.torrent.is_paused() {
+        tracing::info!(torrent = %share.name, "Resuming seeding");
         share
             .session
             .unpause(&share.torrent)
             .await
             .map_err(|error| format!("Could not resume seeding: {error:#}"))?;
     } else {
+        tracing::info!(torrent = %share.name, "Pausing seeding");
         share
             .session
             .pause(&share.torrent)
@@ -1024,6 +1509,7 @@ async fn toggle_seeding(state: State<'_, AppState>) -> Result<ShareSnapshot, Str
 async fn clear_share(state: State<'_, AppState>) -> Result<(), String> {
     let mut active = state.share.lock().await;
     if let Some(share) = active.take() {
+        tracing::info!(torrent = %share.name, "Clearing share and stopping torrent session");
         share.session.stop().await;
         if let Some(staged_source) = &share.staged_source {
             remove_staged_source(staged_source)?;
@@ -1034,14 +1520,59 @@ async fn clear_share(state: State<'_, AppState>) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let debug_log = Arc::new(DebugLog::default());
+    let startup_debug_log = Arc::clone(&debug_log);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_target(true)
+        .with_thread_ids(true)
+        .with_thread_names(true)
+        .with_file(true)
+        .with_line_number(true)
+        .with_writer(DebugLogMakeWriter(Arc::clone(&debug_log)))
+        .finish();
+    if let Err(error) = tracing::subscriber::set_global_default(subscriber) {
+        debug_log.set_tracing_setup_error(Some(error.to_string()));
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(AppState::default())
+        .manage(AppState {
+            debug_log: Arc::clone(&debug_log),
+            ..AppState::default()
+        })
+        .setup(move |app| {
+            let configured =
+                debug_mode_config_path(app.handle()).and_then(|path| read_debug_mode(&path));
+            match configured {
+                Ok(true) => match debug_log_directories(app.handle()).and_then(
+                    |(preferred_directory, fallback_directory)| {
+                        startup_debug_log
+                            .set_enabled(true, &preferred_directory, &fallback_directory)
+                            .map(|_| ())
+                    },
+                ) {
+                    Ok(()) => {}
+                    Err(error) => startup_debug_log.set_error(error),
+                },
+                Ok(false) => {}
+                Err(error) => startup_debug_log.set_error(error),
+            }
+            tracing::info!(
+                app_version = env!("CARGO_PKG_VERSION"),
+                librqbit_version = librqbit::version(),
+                "Torrent Share started"
+            );
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             parse_tracker_list_command,
             fetch_tracker_list_command,
             get_source_info,
             create_share,
+            initialize_debug_mode,
+            set_debug_mode,
+            write_debug_event,
             get_peer_download_log,
             save_torrent_file,
             get_share_status,
@@ -1055,8 +1586,9 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        PeerDownloadLogEntry, append_peer_download_log_entry, format_bytes, is_public_ip,
-        magnet_link, parse_tracker_list, paths_refer_to_same_file, peer_ip, ratio_percent,
+        DebugLog, PeerDownloadLogEntry, append_peer_download_log_entry, format_bytes,
+        initialize_debug_mode_preference, is_public_ip, magnet_link, parse_tracker_list,
+        paths_refer_to_same_file, peer_ip, persist_debug_mode, ratio_percent, read_debug_mode,
         read_peer_download_log, remove_staged_source, serialize_compatible_torrent, source_size,
         stage_source_for_seeding,
     };
@@ -1085,6 +1617,107 @@ mod tests {
     fn tracker_lists_reject_unsupported_schemes_and_credentials() {
         assert!(parse_tracker_list("file:///private/data").is_err());
         assert!(parse_tracker_list("https://user:pass@tracker.example/announce").is_err());
+    }
+
+    #[test]
+    fn debug_log_appends_events_only_while_enabled() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "torrent-share-debug-log-test-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).expect("create debug-log test directory");
+        let fallback = directory.join("fallback");
+        fs::create_dir_all(&fallback).expect("create debug-log fallback directory");
+        let logger = DebugLog::default();
+
+        let path = logger
+            .set_enabled(true, &directory, &fallback)
+            .expect("enable debug log")
+            .expect("debug log path");
+        logger
+            .write_event(b"captured event\n")
+            .expect("write debug event");
+        logger
+            .set_enabled(false, &directory, &fallback)
+            .expect("disable debug log");
+        logger
+            .write_event(b"ignored event\n")
+            .expect("write while disabled");
+        let contents = fs::read_to_string(&path).expect("read debug log");
+
+        assert!(contents.contains("--- Debug mode enabled:"));
+        assert!(contents.contains("captured event"));
+        assert!(contents.contains("--- Debug mode disabled ---"));
+        assert!(!contents.contains("ignored event"));
+        fs::remove_dir_all(directory).expect("remove debug-log test directory");
+    }
+
+    #[test]
+    fn debug_mode_preference_persists_and_defaults_off() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "torrent-share-debug-setting-test-{}-{unique}",
+            std::process::id()
+        ));
+        let path = directory.join("debug-mode.txt");
+
+        assert!(!read_debug_mode(&path).expect("missing setting defaults off"));
+        persist_debug_mode(&path, true).expect("save enabled setting");
+        assert!(read_debug_mode(&path).expect("read enabled setting"));
+        persist_debug_mode(&path, false).expect("save disabled setting");
+        assert!(!read_debug_mode(&path).expect("read disabled setting"));
+
+        fs::remove_dir_all(directory).expect("remove debug-setting test directory");
+    }
+
+    #[test]
+    fn debug_mode_preference_rejects_corrupt_values() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "torrent-share-debug-setting-test-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).expect("create debug-setting test directory");
+        let path = directory.join("debug-mode.txt");
+        fs::write(&path, "sometimes").expect("write corrupt setting");
+
+        assert!(read_debug_mode(&path).is_err());
+
+        fs::remove_dir_all(directory).expect("remove debug-setting test directory");
+    }
+
+    #[test]
+    fn debug_mode_migrates_legacy_setting_only_when_native_setting_is_missing() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "torrent-share-debug-migration-test-{}-{unique}",
+            std::process::id()
+        ));
+        let path = directory.join("debug-mode.txt");
+
+        assert_eq!(
+            initialize_debug_mode_preference(&path, true).expect("migrate legacy setting"),
+            (true, true)
+        );
+        assert_eq!(
+            initialize_debug_mode_preference(&path, false).expect("keep native setting"),
+            (true, false)
+        );
+
+        fs::remove_dir_all(directory).expect("remove debug-migration test directory");
     }
 
     #[test]

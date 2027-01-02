@@ -257,6 +257,22 @@
               <p class="settings-footnote">The default tracker set and DHT are enabled for peer discovery. Trackers and peers can see your IP address. File contents stay on your device until sent directly to peers.</p>
             </section>
           </div>
+          <section class="settings-card debug-settings-card" aria-labelledby="debug-heading">
+            <div class="section-title">
+              <span class="section-doodle settings-doodle" aria-hidden="true">!</span>
+              <div>
+                <h2 id="debug-heading">Debug logging</h2>
+                <p>Capture detailed information to help diagnose connection and download problems.</p>
+              </div>
+            </div>
+            <div class="toggle-setting debug-toggle">
+              <label class="toggle-copy" for="debug-mode"><strong>Debug mode</strong><small>Changing this setting restarts the app and stops any active share.</small></label>
+              <input id="debug-mode" type="checkbox" disabled />
+              <label class="toggle" for="debug-mode" aria-hidden="true"></label>
+            </div>
+            <p class="setting-tip-text">Turning Debug mode on or off restarts Torrent Share; any active share stops seeding, so start it again afterward. When enabled, logging starts before the app opens and writes to log.txt. The log can include file paths, torrent info hashes, tracker URLs, peer IP addresses, errors, and detailed transfer status. It stays on this computer and can grow while enabled. Turn this on before reproducing a problem, then turn it off and send log.txt to whoever is helping you.</p>
+            <p class="debug-mode-status" id="debug-mode-status" role="status" aria-live="polite"></p>
+          </section>
         </section>
 
         <section class="tab-panel" id="panel-help" role="tabpanel" aria-labelledby="tab-help" data-panel="help" hidden>

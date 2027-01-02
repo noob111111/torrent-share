@@ -185,6 +185,11 @@ h1, h2, h3, p { margin-top: 0; }
 
 .settings-layout { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); align-items: start; gap: 12px; }
 .settings-card { padding: 19px; }
+.debug-settings-card { margin-top: 12px; }
+.debug-toggle { margin: 15px 0 10px; }
+.setting-tip-text, .debug-mode-status { margin: 0; color: var(--muted); font-size: 8px; line-height: 1.6; }
+.debug-mode-status { margin-top: 8px; overflow-wrap: anywhere; color: var(--lime); }
+.debug-mode-status[data-kind="error"] { color: var(--red); }
 .setting-label-row { position: relative; display: flex; align-items: center; gap: 7px; margin: 17px 0 7px; }
 .setting-label-row label { color: #c5c6bb; font-size: 9px; font-weight: 660; }
 .tip-trigger { display: grid; width: 17px; height: 17px; flex: 0 0 auto; place-items: center; padding: 0; border: 1px solid #55594d; border-radius: 50%; background: #1b1e18; color: #c3c4b8; font-family: Georgia, serif; font-size: 10px; font-weight: 700; cursor: help; }

@@ -1,13 +1,13 @@
 {
   "name": "torrent-share",
   "private": true,
-  "version": "0.3.5",
+  "version": "0.3.6",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "test": "node --test",
-    "build:portable": "tauri build --no-bundle",
+    "build:portable": "tauri build --no-bundle --features portable",
     "tauri": "tauri"
   },
   "dependencies": {
