@@ -25,13 +25,23 @@ const elementIds = [
   "copy-magnet", "copy-feedback", "save-torrent", "torrent-feedback", "check-progress",
   "check-progress-value", "check-progress-bar", "uploaded-value", "speed-value", "ratio-value",
   "ratio-bar", "stop-share", "clear-share", "share-message",
+  "receive-magnet", "receive-folder-path", "choose-receive-folder", "receive-network-acknowledgment",
+  "start-receiving", "receive-form-message", "receive-status-pill", "receive-empty", "receive-progress",
+  "receive-name", "receive-info-hash", "receive-output-folder", "receive-bytes", "receive-progress-bar",
+  "receive-progress-value", "receive-total-size", "receive-speed", "receive-peer-count", "receive-error",
+  "stop-receiving", "receive-log-path", "copy-receive-log-path", "receive-activity",
 ];
 const elements = Object.fromEntries(elementIds.map((id) => [id, document.getElementById(id)]));
 elements["download-log-details"].open = false;
 
 let sourcePath = "";
+let receiveFolder = localStorage.getItem("torrent-share.receiveFolder") || "";
 let trackerUrls = loadTrackers();
 let activeShare = false;
+let activeReceive = false;
+let receiveStopped = false;
+let lastReceiveLog = "";
+let receiveTimer;
 let statusTimer;
 let sourceLookup = 0;
 let peerLabels = loadPeerLabels();
@@ -215,6 +225,149 @@ function formatBytes(bytes) {
 function setStatus(label, variant) {
   elements["status-pill"].className = `status-pill status-${variant}`;
   elements["status-pill"].lastChild.textContent = ` ${label}`;
+}
+
+function setReceivingStatus(label, variant) {
+  elements["receive-status-pill"].className = `status-pill status-${variant}`;
+  elements["receive-status-pill"].lastChild.textContent = ` ${label}`;
+}
+
+function updateReceiveButton() {
+  elements["receive-folder-path"].textContent = receiveFolder || "Choose a folder on this computer";
+  elements["receive-folder-path"].title = receiveFolder;
+  elements["start-receiving"].disabled = Boolean(
+    activeReceive ||
+    !elements["receive-magnet"].value.trim() ||
+    !receiveFolder ||
+    !elements["receive-network-acknowledgment"].checked
+  );
+}
+
+function renderReceivingStatus(snapshot) {
+  elements["receive-empty"].hidden = true;
+  elements["receive-progress"].hidden = false;
+  elements["receive-name"].textContent = snapshot.name || "Waiting for torrent metadata";
+  elements["receive-info-hash"].textContent = snapshot.info_hash || "—";
+  elements["receive-output-folder"].textContent = snapshot.output_folder || receiveFolder || "—";
+  elements["receive-output-folder"].title = snapshot.output_folder || receiveFolder;
+  elements["receive-bytes"].textContent = snapshot.downloaded_human;
+  elements["receive-progress-bar"].style.width = `${Math.min(Number(snapshot.progress_percent) || 0, 100)}%`;
+  elements["receive-progress-value"].textContent = snapshot.total_bytes
+    ? `${(Number(snapshot.progress_percent) || 0).toFixed(1)}%`
+    : "Waiting for metadata";
+  elements["receive-total-size"].textContent = snapshot.total_bytes
+    ? `of ${snapshot.total_human}`
+    : "Size unknown";
+  elements["receive-speed"].textContent = snapshot.download_speed || "0 B/s";
+  elements["receive-peer-count"].textContent =
+    `${snapshot.connected_peers} connected · ${snapshot.connecting_peers} connecting`;
+  elements["receive-error"].textContent = snapshot.error || snapshot.log_error || "";
+  const label = receiveStopped ? "Stopped" : snapshot.status_label;
+  const variant = receiveStopped ? "paused" : snapshot.error ? "error" : snapshot.status_label === "Complete" ? "live" : "working";
+  setReceivingStatus(label, variant);
+  elements["stop-receiving"].hidden = !activeReceive;
+  elements["start-receiving"].disabled = activeReceive;
+}
+
+async function refreshReceivingStatus() {
+  if (!activeReceive) return;
+  try {
+    const snapshot = await invoke("get_receiving_status");
+    renderReceivingStatus(snapshot);
+  } catch (error) {
+    activeReceive = false;
+    receiveStopped = true;
+    elements["receive-error"].textContent = `Receiver status is unavailable: ${error}`;
+    elements["stop-receiving"].hidden = true;
+    setReceivingStatus("Stopped", "error");
+    updateReceiveButton();
+  }
+}
+
+async function refreshReceivingLog() {
+  try {
+    const log = await invoke("get_receiving_log");
+    elements["receive-log-path"].textContent = log.path;
+    const activity = log.error || (log.entries.length
+      ? log.entries.join("\n")
+      : "No receive attempt yet.");
+    if (activity !== lastReceiveLog) {
+      elements["receive-activity"].textContent = activity;
+      lastReceiveLog = activity;
+    }
+  } catch (error) {
+    elements["receive-activity"].textContent = `Couldn't read receiver activity: ${error}`;
+  }
+}
+
+async function chooseReceiveFolder() {
+  try {
+    const selection = await open({ directory: true, multiple: false });
+    if (typeof selection !== "string") return;
+    receiveFolder = selection;
+    localStorage.setItem("torrent-share.receiveFolder", selection);
+    updateReceiveButton();
+  } catch (error) {
+    elements["receive-form-message"].dataset.kind = "error";
+    elements["receive-form-message"].textContent = `Couldn't open the folder picker: ${error}`;
+  }
+}
+
+async function startReceiving() {
+  const magnet = elements["receive-magnet"].value.trim();
+  if (!magnet || !receiveFolder || !elements["receive-network-acknowledgment"].checked) return;
+  elements["start-receiving"].disabled = true;
+  elements["receive-form-message"].dataset.kind = "";
+  elements["receive-form-message"].textContent = "Starting receiver…";
+  try {
+    const snapshot = await invoke("start_receiving", {
+      magnet,
+      outputFolder: receiveFolder,
+      networkAcknowledged: true,
+    });
+    activeReceive = true;
+    receiveStopped = false;
+    renderReceivingStatus(snapshot);
+    elements["receive-form-message"].textContent = "Receiver started. Leave Torrent Share open while it connects and downloads.";
+    await refreshReceivingLog();
+    updateReceiveButton();
+    clearInterval(receiveTimer);
+    receiveTimer = setInterval(() => {
+      void refreshReceivingStatus();
+      void refreshReceivingLog();
+    }, 1000);
+  } catch (error) {
+    elements["receive-form-message"].dataset.kind = "error";
+    elements["receive-form-message"].textContent = String(error);
+    updateReceiveButton();
+    await refreshReceivingLog();
+  }
+}
+
+async function stopReceiving() {
+  elements["stop-receiving"].disabled = true;
+  try {
+    await invoke("stop_receiving");
+    activeReceive = false;
+    receiveStopped = true;
+    setReceivingStatus("Stopped", "paused");
+    elements["stop-receiving"].hidden = true;
+    elements["receive-form-message"].textContent = "Receiving stopped.";
+    clearInterval(receiveTimer);
+    updateReceiveButton();
+  } catch (error) {
+    activeReceive = false;
+    receiveStopped = true;
+    setReceivingStatus("Stopped", "error");
+    elements["stop-receiving"].hidden = true;
+    elements["receive-form-message"].dataset.kind = "error";
+    elements["receive-form-message"].textContent = `Receiver stopped, but a final log entry could not be saved: ${error}`;
+    clearInterval(receiveTimer);
+    updateReceiveButton();
+  } finally {
+    elements["stop-receiving"].disabled = false;
+    await refreshReceivingLog();
+  }
 }
 
 function renderStatus(snapshot) {
@@ -582,6 +735,23 @@ elements["save-torrent"].addEventListener("click", async () => {
     elements["share-message"].textContent = String(error);
   }
 });
+elements["choose-receive-folder"].addEventListener("click", chooseReceiveFolder);
+elements["receive-magnet"].addEventListener("input", updateReceiveButton);
+elements["receive-network-acknowledgment"].addEventListener("change", updateReceiveButton);
+elements["start-receiving"].addEventListener("click", startReceiving);
+elements["stop-receiving"].addEventListener("click", stopReceiving);
+elements["copy-receive-log-path"].addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(elements["receive-log-path"].textContent);
+    elements["copy-receive-log-path"].textContent = "Copied";
+    setTimeout(() => {
+      elements["copy-receive-log-path"].textContent = "Copy path";
+    }, 1400);
+  } catch (error) {
+    elements["receive-form-message"].dataset.kind = "error";
+    elements["receive-form-message"].textContent = `Couldn't copy the log path: ${error}`;
+  }
+});
 
 for (const tab of document.querySelectorAll("[data-tab]")) {
   tab.addEventListener("click", () => setActiveTab(tab.dataset.tab));
@@ -633,6 +803,8 @@ void getCurrentWebview().onDragDropEvent(handleDropEvent).catch((error) => {
 restoreSettings();
 renderTrackers();
 updateCreateButton();
+updateReceiveButton();
 void initializeDebugMode();
 void refreshPeerDownloadLog();
+void refreshReceivingLog();
 setInterval(refreshPeerDownloadLog, 2000);

@@ -1,12 +1,12 @@
 use std::{
     collections::HashSet,
     fs::OpenOptions,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use librqbit::{
@@ -21,12 +21,14 @@ use url::Url;
 const DEFAULT_PEER_PORT: u16 = 6881;
 const MAX_TRACKER_LIST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TRACKERS: usize = 200;
+const MAX_RECEIVING_LOG_READ_BYTES: u64 = 64 * 1024;
 const MAX_UPLOAD_LIMIT_KIB: u32 = 100_000;
 const ALLOWED_PIECE_LENGTHS: [u32; 4] = [262_144, 1_048_576, 4_194_304, 16_777_216];
 
 #[derive(Default)]
 struct AppState {
     share: tokio::sync::Mutex<Option<ActiveShare>>,
+    receiving: tokio::sync::Mutex<Option<ActiveReceive>>,
     debug_log: Arc<DebugLog>,
 }
 
@@ -328,6 +330,15 @@ struct ActiveShare {
     staged_source: Option<PathBuf>,
 }
 
+struct ActiveReceive {
+    session: Arc<Session>,
+    torrent: Arc<ManagedTorrent>,
+    log_path: PathBuf,
+    last_logged_at: Instant,
+    last_logged_state: String,
+    log_error: Option<String>,
+}
+
 impl Drop for ActiveShare {
     fn drop(&mut self) {
         self.peer_log_task.abort();
@@ -354,6 +365,32 @@ struct ShareSnapshot {
     upload_speed: String,
     paused: bool,
     status_label: String,
+    error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct ReceivingSnapshot {
+    name: String,
+    info_hash: String,
+    output_folder: String,
+    log_path: String,
+    status_label: String,
+    total_bytes: u64,
+    total_human: String,
+    downloaded_bytes: u64,
+    downloaded_human: String,
+    progress_percent: f64,
+    download_speed: String,
+    connected_peers: u32,
+    connecting_peers: u32,
+    error: Option<String>,
+    log_error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ReceivingLogSnapshot {
+    path: String,
+    entries: Vec<String>,
     error: Option<String>,
 }
 
@@ -720,6 +757,124 @@ fn snapshot(share: &ActiveShare) -> ShareSnapshot {
         paused,
         status_label: status_label.to_string(),
         error,
+    }
+}
+
+fn append_receiving_log(path: &Path, message: &str) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("Could not open receiving log {}: {error}", path.display()))?;
+    writeln!(file, "{} {message}", timestamp_for_log())
+        .map_err(|error| format!("Could not write receiving log {}: {error}", path.display()))
+}
+
+fn validate_magnet_link(magnet: &str) -> Result<(), String> {
+    if magnet.len() > 64 * 1024 {
+        return Err("The magnet link is too long.".to_string());
+    }
+    let parsed =
+        Url::parse(magnet.trim()).map_err(|error| format!("Invalid magnet link: {error}"))?;
+    if parsed.scheme() != "magnet" {
+        return Err("Paste a magnet link starting with magnet:?xt=urn:btih:.".to_string());
+    }
+    if !parsed
+        .query_pairs()
+        .any(|(key, value)| key == "xt" && value.to_ascii_lowercase().starts_with("urn:btih:"))
+    {
+        return Err(
+            "The magnet link does not contain a supported BitTorrent info hash.".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn receiving_snapshot(receiving: &mut ActiveReceive) -> ReceivingSnapshot {
+    let stats = receiving.torrent.stats();
+    let (connected_peers, connecting_peers, download_speed) = stats
+        .live
+        .as_ref()
+        .map(|live| {
+            (
+                live.snapshot.peer_stats.live,
+                live.snapshot.peer_stats.connecting,
+                live.download_speed.to_string(),
+            )
+        })
+        .unwrap_or((0, 0, "0 B/s".to_string()));
+    let error = stats.error.clone();
+    let status_label = if error.is_some() {
+        "Error"
+    } else if stats.total_bytes == 0 {
+        "Requesting metadata"
+    } else if stats.finished {
+        "Complete"
+    } else if connected_peers > 0 && stats.progress_bytes == 0 {
+        "Peer connected; waiting for data"
+    } else if connected_peers > 0 {
+        "Downloading"
+    } else if connecting_peers > 0 {
+        "Connecting to peers"
+    } else {
+        "Finding peers"
+    };
+    let info_hash = format!("{:?}", receiving.torrent.info_hash());
+    let name = receiving
+        .torrent
+        .name()
+        .unwrap_or_else(|| "Waiting for torrent metadata".to_string());
+    let signature = format!(
+        "status={status_label} total_bytes={} downloaded_bytes={} connected_peers={connected_peers} connecting_peers={connecting_peers} error={:?}",
+        stats.total_bytes, stats.progress_bytes, error
+    );
+    if signature != receiving.last_logged_state
+        || receiving.last_logged_at.elapsed() >= Duration::from_secs(10)
+    {
+        let message = format!(
+            "receive status info_hash={info_hash} name={name:?} {signature} download_speed={download_speed:?}"
+        );
+        if let Err(log_error) = append_receiving_log(&receiving.log_path, &message) {
+            tracing::error!(error = %log_error, "Could not append receive status to diagnostics log");
+            receiving.log_error = Some(log_error);
+        } else {
+            receiving.log_error = None;
+        }
+        tracing::trace!(
+            info_hash,
+            status = status_label,
+            total_bytes = stats.total_bytes,
+            downloaded_bytes = stats.progress_bytes,
+            connected_peers,
+            connecting_peers,
+            download_speed,
+            error = ?error,
+            "Receiving status snapshot"
+        );
+        receiving.last_logged_state = signature;
+        receiving.last_logged_at = Instant::now();
+    }
+
+    ReceivingSnapshot {
+        name,
+        info_hash,
+        output_folder: receiving.torrent.output_folder().display().to_string(),
+        log_path: receiving.log_path.display().to_string(),
+        status_label: status_label.to_string(),
+        total_bytes: stats.total_bytes,
+        total_human: format_bytes(stats.total_bytes),
+        downloaded_bytes: stats.progress_bytes,
+        downloaded_human: format_bytes(stats.progress_bytes),
+        progress_percent: if stats.total_bytes == 0 {
+            0.0
+        } else {
+            (stats.progress_bytes as f64 / stats.total_bytes as f64 * 100.0).clamp(0.0, 100.0)
+        },
+        download_speed,
+        connected_peers,
+        connecting_peers,
+        error,
+        log_error: receiving.log_error.clone(),
     }
 }
 
@@ -1323,6 +1478,200 @@ async fn create_share(
 }
 
 #[tauri::command]
+async fn start_receiving(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    magnet: String,
+    output_folder: String,
+    network_acknowledged: bool,
+) -> Result<ReceivingSnapshot, String> {
+    if !network_acknowledged {
+        return Err("Confirm the network-visibility notice before receiving.".to_string());
+    }
+    let magnet = magnet.trim().to_string();
+    validate_magnet_link(&magnet)?;
+
+    let mut receiving = state.receiving.lock().await;
+    if receiving.is_some() {
+        return Err("Stop the current receive before starting another.".to_string());
+    }
+
+    let output_folder = PathBuf::from(output_folder);
+    std::fs::create_dir_all(&output_folder)
+        .map_err(|error| format!("Could not create download folder: {error}"))?;
+    if !output_folder.is_dir() {
+        return Err("Choose an existing folder for received files.".to_string());
+    }
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate app data folder: {error}"))?;
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|error| format!("Could not create app data folder: {error}"))?;
+    let log_path = data_dir.join("receiving-log.txt");
+    append_receiving_log(
+        &log_path,
+        &format!(
+            "receive started output_folder={:?} magnet_length={} dht_enabled=true",
+            output_folder,
+            magnet.len()
+        ),
+    )?;
+
+    tracing::info!(
+        output_folder = %output_folder.display(),
+        magnet_length = magnet.len(),
+        dht_enabled = true,
+        "Starting torrent receive"
+    );
+    let session_options = SessionOptions {
+        listen: Some(ListenerOptions::default()),
+        ..SessionOptions::default()
+    };
+    let session = Session::new_with_opts(data_dir.join("receive-cache"), session_options)
+        .await
+        .map_err(|error| {
+            let message = format!("Could not start the receiving session: {error:#}");
+            let _ = append_receiving_log(&log_path, &format!("receive failed error={message:?}"));
+            message
+        })?;
+
+    let added = match session
+        .add_torrent(
+            AddTorrent::from_url(magnet.clone()),
+            Some(AddTorrentOptions {
+                output_folder: Some(output_folder.to_string_lossy().into_owned()),
+                peer_limit: Some(80),
+                ..AddTorrentOptions::default()
+            }),
+        )
+        .await
+    {
+        Ok(added) => added,
+        Err(error) => {
+            session.stop().await;
+            let message = format!("Could not start receiving this torrent: {error:#}");
+            let _ = append_receiving_log(&log_path, &format!("receive failed error={message:?}"));
+            tracing::error!(error = %format!("{error:#}"), "Could not add magnet to receiving session");
+            return Err(message);
+        }
+    };
+    let torrent = match added.into_handle() {
+        Some(torrent) => torrent,
+        None => {
+            session.stop().await;
+            let message = "The receiving session did not return a torrent handle.".to_string();
+            let _ = append_receiving_log(&log_path, &format!("receive failed error={message:?}"));
+            return Err(message);
+        }
+    };
+    let info_hash = format!("{:?}", torrent.info_hash());
+    let initial_log_error = append_receiving_log(
+        &log_path,
+        &format!(
+            "torrent added info_hash={info_hash} output_folder={:?}",
+            torrent.output_folder()
+        ),
+    )
+    .err();
+    if let Some(error) = &initial_log_error {
+        tracing::error!(error = %error, "Could not record torrent receive start details");
+    }
+    tracing::info!(info_hash, "Magnet accepted; requesting torrent metadata");
+    *receiving = Some(ActiveReceive {
+        session,
+        torrent,
+        log_path,
+        last_logged_at: Instant::now(),
+        last_logged_state: String::new(),
+        log_error: initial_log_error,
+    });
+    let active = receiving
+        .as_mut()
+        .ok_or_else(|| "The receiving session was not saved.".to_string())?;
+    Ok(receiving_snapshot(active))
+}
+
+#[tauri::command]
+async fn get_receiving_status(state: State<'_, AppState>) -> Result<ReceivingSnapshot, String> {
+    let mut receiving = state.receiving.lock().await;
+    let active = receiving
+        .as_mut()
+        .ok_or_else(|| "There is no active receive.".to_string())?;
+    Ok(receiving_snapshot(active))
+}
+
+#[tauri::command]
+async fn get_receiving_log(app: tauri::AppHandle) -> Result<ReceivingLogSnapshot, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate app data folder: {error}"))?;
+    let path = data_dir.join("receiving-log.txt");
+    let read_result = (|| -> std::io::Result<String> {
+        let mut file = std::fs::File::open(&path)?;
+        let length = file.metadata()?.len();
+        let offset = length.saturating_sub(MAX_RECEIVING_LOG_READ_BYTES);
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_RECEIVING_LOG_READ_BYTES)
+            .read_to_end(&mut bytes)?;
+        let mut contents = String::from_utf8_lossy(&bytes).into_owned();
+        if offset > 0 {
+            if let Some(newline) = contents.find('\n') {
+                contents.drain(..=newline);
+            } else {
+                contents.clear();
+            }
+        }
+        Ok(contents)
+    })();
+    let contents = match read_result {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReceivingLogSnapshot {
+                path: path.display().to_string(),
+                entries: Vec::new(),
+                error: None,
+            });
+        }
+        Err(error) => {
+            return Ok(ReceivingLogSnapshot {
+                path: path.display().to_string(),
+                entries: Vec::new(),
+                error: Some(format!("Could not read receiving log: {error}")),
+            });
+        }
+    };
+    let mut entries: Vec<String> = contents
+        .lines()
+        .rev()
+        .take(100)
+        .map(str::to_string)
+        .collect();
+    entries.reverse();
+    Ok(ReceivingLogSnapshot {
+        path: path.display().to_string(),
+        entries,
+        error: None,
+    })
+}
+
+#[tauri::command]
+async fn stop_receiving(state: State<'_, AppState>) -> Result<(), String> {
+    let mut receiving = state.receiving.lock().await;
+    if let Some(receiving) = receiving.take() {
+        let log_result = append_receiving_log(&receiving.log_path, "receive stopped by user");
+        tracing::info!(info_hash = ?receiving.torrent.info_hash(), "Stopping torrent receive");
+        receiving.session.stop().await;
+        log_result?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn initialize_debug_mode(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -1570,6 +1919,10 @@ pub fn run() {
             fetch_tracker_list_command,
             get_source_info,
             create_share,
+            start_receiving,
+            get_receiving_status,
+            get_receiving_log,
+            stop_receiving,
             initialize_debug_mode,
             set_debug_mode,
             write_debug_event,
@@ -1586,11 +1939,11 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        DebugLog, PeerDownloadLogEntry, append_peer_download_log_entry, format_bytes,
-        initialize_debug_mode_preference, is_public_ip, magnet_link, parse_tracker_list,
-        paths_refer_to_same_file, peer_ip, persist_debug_mode, ratio_percent, read_debug_mode,
-        read_peer_download_log, remove_staged_source, serialize_compatible_torrent, source_size,
-        stage_source_for_seeding,
+        DebugLog, PeerDownloadLogEntry, append_peer_download_log_entry, append_receiving_log,
+        format_bytes, initialize_debug_mode_preference, is_public_ip, magnet_link,
+        parse_tracker_list, paths_refer_to_same_file, peer_ip, persist_debug_mode, ratio_percent,
+        read_debug_mode, read_peer_download_log, remove_staged_source,
+        serialize_compatible_torrent, source_size, stage_source_for_seeding, validate_magnet_link,
     };
     use std::{
         fs,
@@ -1617,6 +1970,39 @@ mod tests {
     fn tracker_lists_reject_unsupported_schemes_and_credentials() {
         assert!(parse_tracker_list("file:///private/data").is_err());
         assert!(parse_tracker_list("https://user:pass@tracker.example/announce").is_err());
+    }
+
+    #[test]
+    fn receiving_accepts_bitcoin_hash_magnets_only() {
+        assert!(
+            validate_magnet_link(
+                "magnet:?xt=urn:btih:0123456789012345678901234567890123456789&dn=sample"
+            )
+            .is_ok()
+        );
+        assert!(validate_magnet_link("https://tracker.example/announce").is_err());
+        assert!(validate_magnet_link("magnet:?dn=sample").is_err());
+    }
+
+    #[test]
+    fn receiving_log_appends_each_event() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "torrent-share-receiving-log-test-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).expect("create receiving-log test directory");
+        let path = directory.join("receiving-log.txt");
+        append_receiving_log(&path, "receive started").expect("append initial event");
+        append_receiving_log(&path, "metadata resolved").expect("append metadata event");
+
+        let contents = fs::read_to_string(&path).expect("read receiving log");
+        assert!(contents.contains("receive started"));
+        assert!(contents.contains("metadata resolved"));
+        fs::remove_dir_all(directory).expect("remove receiving-log test directory");
     }
 
     #[test]

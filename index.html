@@ -15,6 +15,7 @@
         </a>
         <nav class="tabs" role="tablist" aria-label="Main navigation">
           <button class="tab-button is-active" id="tab-share" type="button" role="tab" aria-selected="true" aria-controls="panel-share" data-tab="share">Share</button>
+          <button class="tab-button" id="tab-receiving" type="button" role="tab" aria-selected="false" aria-controls="panel-receiving" data-tab="receiving" tabindex="-1">Receiving</button>
           <button class="tab-button" id="tab-settings" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" data-tab="settings" tabindex="-1">Settings</button>
           <button class="tab-button" id="tab-help" type="button" role="tab" aria-selected="false" aria-controls="panel-help" data-tab="help" tabindex="-1">Help</button>
         </nav>
@@ -149,6 +150,82 @@
           <p class="bottom-note">Keep Torrent Share open while your friend downloads.</p>
         </section>
 
+        <!-- TEMPORARY diagnostic workflow: remove the Receiving tab before the stable 1.0 release. -->
+        <section class="tab-panel" id="panel-receiving" role="tabpanel" aria-labelledby="tab-receiving" data-panel="receiving" hidden>
+          <div class="page-heading compact-heading">
+            <p class="eyebrow">TEMPORARY DIAGNOSTICS <span>/</span> INCOMING</p>
+            <h1>Receiving<span class="heading-period">.</span></h1>
+            <p class="page-subtitle">Test a magnet link here and capture the receiver’s metadata, discovery, peer, and download status.</p>
+          </div>
+          <div class="receiving-layout">
+            <section class="content-card receiving-card" aria-labelledby="receiving-input-heading">
+              <div class="section-title">
+                <span class="section-doodle" aria-hidden="true">↓</span>
+                <div>
+                  <h2 id="receiving-input-heading">Try a magnet link</h2>
+                  <p>Downloads go directly to the folder you choose. Torrent Share does not upload them to a server.</p>
+                </div>
+              </div>
+              <label class="receiving-label" for="receive-magnet">Magnet link from your friend</label>
+              <textarea id="receive-magnet" rows="4" spellcheck="false" placeholder="magnet:?xt=urn:btih:…"></textarea>
+              <div class="receiving-folder-row">
+                <div class="receiving-folder-copy">
+                  <strong>Save downloaded files to</strong>
+                  <small id="receive-folder-path">Choose a folder on this computer</small>
+                </div>
+                <button class="button button-secondary" id="choose-receive-folder" type="button">Choose folder</button>
+              </div>
+              <label class="privacy-check">
+                <input id="receive-network-acknowledgment" type="checkbox" />
+                <span class="custom-check" aria-hidden="true"></span>
+                <span>Trackers and peers can see my IP address while I look for this torrent.</span>
+              </label>
+              <button class="button button-primary" id="start-receiving" type="button" disabled>
+                <span>Start receiving</span><span aria-hidden="true">→</span>
+              </button>
+              <p class="form-message" id="receive-form-message" role="status" aria-live="polite"></p>
+              <p class="receiving-diagnostic-note">For full engine traces, turn on <strong>Settings → Debug logging</strong> before testing. Debug mode restarts the app and stops any active transfer.</p>
+            </section>
+
+            <section class="status-card receiving-status-card" aria-label="Receiving status">
+              <div class="status-topline">
+                <span class="status-title">Download status</span>
+                <span class="status-pill status-idle" id="receive-status-pill"><span></span> Not receiving</span>
+              </div>
+              <div class="receiving-empty" id="receive-empty">Paste a friend’s magnet link, choose where to save it, and start receiving.</div>
+              <div class="receiving-progress" id="receive-progress" hidden>
+                <strong class="receiving-name" id="receive-name"></strong>
+                <div class="receive-detail"><span>Info hash</span><code id="receive-info-hash"></code></div>
+                <div class="receive-detail"><span>Download folder</span><code id="receive-output-folder"></code></div>
+                <div class="receive-detail"><span>Downloaded</span><strong id="receive-bytes"></strong></div>
+                <div class="check-track"><span id="receive-progress-bar"></span></div>
+                <div class="receive-progress-caption"><span id="receive-progress-value">0%</span><span id="receive-total-size"></span></div>
+                <div class="stats-grid">
+                  <div class="stat-card"><span>DOWNLOAD SPEED</span><strong id="receive-speed">0 B/s</strong></div>
+                  <div class="stat-card"><span>PEERS</span><strong id="receive-peer-count">0 connected</strong></div>
+                </div>
+                <p class="share-message" id="receive-error"></p>
+                <button class="button button-stop receive-stop" id="stop-receiving" type="button" hidden>Stop receiving</button>
+              </div>
+              <div class="receive-log-location">
+                <span>Diagnostic log</span><code id="receive-log-path">Loading log location…</code>
+                <button class="text-button" id="copy-receive-log-path" type="button">Copy path</button>
+              </div>
+            </section>
+          </div>
+          <details class="download-log-card receive-activity-card" open>
+            <summary class="download-log-summary">
+              <span class="download-log-summary-copy">
+                <strong>Recent receiver activity</strong>
+                <small>Latest metadata, discovery, peer, and progress events</small>
+              </span>
+            </summary>
+            <div class="download-log-content">
+              <pre class="receive-activity" id="receive-activity" aria-live="polite">No receive attempt yet.</pre>
+            </div>
+          </details>
+        </section>
+
         <section class="tab-panel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" data-panel="settings" hidden>
           <div class="page-heading compact-heading">
             <p class="eyebrow">MAKE IT YOURS</p>
@@ -266,11 +343,11 @@
               </div>
             </div>
             <div class="toggle-setting debug-toggle">
-              <label class="toggle-copy" for="debug-mode"><strong>Debug mode</strong><small>Changing this setting restarts the app and stops any active share.</small></label>
+              <label class="toggle-copy" for="debug-mode"><strong>Debug mode</strong><small>Changing this setting restarts the app and stops any active transfer.</small></label>
               <input id="debug-mode" type="checkbox" disabled />
               <label class="toggle" for="debug-mode" aria-hidden="true"></label>
             </div>
-            <p class="setting-tip-text">Turning Debug mode on or off restarts Torrent Share; any active share stops seeding, so start it again afterward. When enabled, logging starts before the app opens and writes to log.txt. The log can include file paths, torrent info hashes, tracker URLs, peer IP addresses, errors, and detailed transfer status. It stays on this computer and can grow while enabled. Turn this on before reproducing a problem, then turn it off and send log.txt to whoever is helping you.</p>
+            <p class="setting-tip-text">Turning Debug mode on or off restarts Torrent Share, stopping any active sending or receiving transfer. Start it again after the app reopens. When enabled, logging starts before the app opens and writes to log.txt. The log can include file paths, torrent info hashes, tracker URLs, peer IP addresses, errors, and detailed transfer status. It stays on this computer and can grow while enabled. Turn this on before reproducing a problem, then turn it off and send log.txt to whoever is helping you.</p>
             <p class="debug-mode-status" id="debug-mode-status" role="status" aria-live="polite"></p>
           </section>
         </section>
@@ -306,6 +383,12 @@
               <h2>Your files &amp; your network</h2>
               <p>Torrent Share makes the torrent on your computer; there is no file-upload server. Your files go only to connected BitTorrent peers. Trackers can see your IP address and the torrent info hash. DHT shares peer-discovery information publicly. UPnP can create an incoming router port mapping while seeding. Peer addresses that receive data are saved locally in the peer download log; copy its path from the Share tab. The app does not anonymize traffic or make private/encrypted torrents.</p>
               <p>Your share ratio is uploaded data divided by the original content size. A 200% ratio means peers have received data equal to twice the original size. The app shows the total size of the selected content separately.</p>
+            </section>
+            <section class="help-card help-wide">
+              <h2>Testing a download</h2>
+              <p>The temporary <strong>Receiving</strong> tab accepts a friend's magnet link and writes the download to a folder you choose. It shows whether metadata arrived, whether peers were found or connected, and whether bytes are downloading. The receiver log is saved locally as <code>receiving-log.txt</code>; Debug mode adds detailed torrent-engine network traces to <code>log.txt</code>.</p>
+              <p>In the receiver log you shared, DNS returned reserved synthetic addresses (<code>198.18.x.x</code> and <code>2001:2::</code>), alongside malformed tracker replies and failed peer connection attempts. That points to DNS rewriting such as fake-IP proxy/VPN mode as a possible cause, but the log cannot identify which network app or setting is responsible. Check the proxy/VPN DNS mode and compare with a different network.</p>
+              <p>This receiver workflow is temporary troubleshooting tooling and is intended to be removed before version 1.0.</p>
             </section>
           </div>
         </section>
